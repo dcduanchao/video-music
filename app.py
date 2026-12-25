@@ -165,9 +165,11 @@ def fetch_source(jdir: Path, source: dict) -> Path:
                          message=f"已提取直链（{info.get('via','')}）：{info.get('title','')[:40]}，下载中")
             import requests
             dest = jdir / "source.mp4"
+            referer = ("https://www.instagram.com/" if "instagram" in url
+                       else "https://www.douyin.com/")
             with requests.get(media_url, stream=True, timeout=120,
                               headers={"User-Agent": extractor.MOBILE_UA,
-                                       "Referer": "https://www.douyin.com/"}) as r:
+                                       "Referer": referer}) as r:
                 r.raise_for_status()
                 with open(dest, "wb") as f:
                     for chunk in r.iter_content(1024 * 256):
