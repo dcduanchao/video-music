@@ -111,3 +111,13 @@ build_exe.bat gpu    :: 强制 GPU 版
 
 cookies 等同登录凭证，不要发给别人、不要提交到 Git 仓库
 （`.gitignore` 已忽略 `cookies.txt`）。
+
+## 解析方式页签
+
+第一步有三个页签：
+
+- **自动**（默认）：本地提取优先（抖音/Instagram 自研路线 + yt-dlp），
+  获取不到时自动调用 Vidoglo 解析兜底；
+- **Vidoglo 页签**：直接调用 vidoglo.com 解析（65 个平台，
+  X 敏感内容等登录墙视频也能下，依赖第三方服务可用性）；
+- **仅本地**：不调用第三方，只用本地提取和 yt-dlp。
