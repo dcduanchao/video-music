@@ -1,0 +1,9 @@
+.venv/
+.venv-build/
+data/
+models/
+tools/
+dist/
+build/
+__pycache__/
+*.spec.bak
