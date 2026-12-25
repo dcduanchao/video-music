@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>伴奏分离 · 降低原唱</title>
+<style>
+  :root{--bg:#0f1115;--card:#1a1e27;--text:#e8eaf0;--muted:#9aa3b5;--accent:#6c8cff;--ok:#3ecf8e;--err:#ff6b6b}
+  *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+  .wrap{max-width:720px;margin:0 auto;padding:28px 18px 60px}
+  h1{font-size:24px;margin:0 0 4px} .sub{color:var(--muted);font-size:14px;margin-bottom:18px}
+  .card{background:var(--card);border:1px solid #262c3a;border-radius:14px;padding:20px;margin-bottom:16px}
+  label{display:block;font-size:14px;color:var(--muted);margin:14px 0 6px}
+  label:first-child{margin-top:0}
+  textarea,select,input[type=file]{width:100%;background:#12151d;color:var(--text);
+    border:1px solid #2c3345;border-radius:10px;padding:11px 12px;font-size:15px}
+  textarea{resize:vertical;min-height:64px}
+  .row{display:flex;gap:12px}.row>div{flex:1}
+  input[type=range]{width:100%;accent-color:var(--accent)}
+  .slider-val{font-size:15px;color:var(--text)}
+  button{background:var(--accent);color:#fff;border:0;border-radius:10px;
+    padding:12px 22px;font-size:16px;cursor:pointer;width:100%;margin-top:18px}
+  button:disabled{opacity:.5;cursor:wait}
+  button.ghost{background:#262c3a;width:auto;padding:9px 16px;font-size:14px;margin-top:0}
+  .badge{display:inline-block;padding:3px 10px;border-radius:99px;background:#262c3a;
+    font-size:13px;color:var(--muted);margin-right:6px}
+  .badge b{color:var(--ok)}
+  #status{font-size:15px;line-height:1.6;white-space:pre-wrap;word-break:break-all}
+  .err{color:var(--err)} .done{color:var(--ok)}
+  audio{width:100%;margin:6px 0 2px}
+  .dl{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+  .dl a{color:var(--accent);text-decoration:none;border:1px solid #2c3345;
+    padding:8px 14px;border-radius:9px;font-size:14px}
+  .hint{font-size:13px;color:var(--muted);line-height:1.7}
+  .hint a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>伴奏分离 · 降低原唱</h1>
+  <div class="sub">粘贴视频链接或上传文件，自动分离人声和伴奏，原唱音量可调。</div>
+
+  <div class="card">
+    <span class="badge" id="deviceBadge">设备检测中…</span>
+    <span class="badge" id="ffmpegBadge"></span>
+  </div>
+
+  <div class="card">
+    <label>视频/音频链接（抖音分享文案整段粘贴也行）</label>
+    <textarea id="url" placeholder="例如：https://v.douyin.com/xxxx/ 或整段分享文案"></textarea>
+    <label>或上传视频/音频文件</label>
+    <input type="file" id="file" accept="video/*,audio/*">
+    <label>原唱音量：<span class="slider-val" id="vocalVal">25%</span>
+      <span class="hint">（0% = 纯伴奏，100% = 原唱原音量）</span></label>
+    <input type="range" id="vocal" min="0" max="100" value="25">
+    <div class="row">
+      <div><label>执行设备</label>
+        <select id="device">
+          <option value="auto">自动（有GPU用GPU）</option>
+          <option value="gpu">GPU</option>
+          <option value="cpu">CPU</option>
+        </select></div>
+      <div><label>分离模型</label>
+        <select id="model">
+          <option value="mdx">MDX（快）</option>
+          <option value="roformer">RoFormer（质量更好，更慢）</option>
+        </select></div>
+    </div>
+    <button id="start">开始分离</button>
+    <p class="hint">抖音链接若下载失败（平台拦截），先用
+      <a href="https://wind-video.ccwu.cc/" target="_blank">解析工具</a> 下载视频文件，
+      再上传到这里，效果一样。</p>
+  </div>
+
+  <div class="card" id="resultCard" style="display:none">
+    <div id="status"></div>
+    <div id="players" style="display:none">
+      <label>混音版（原唱 <span id="mixPct"></span>%）</label>
+      <audio id="mixAudio" controls></audio>
+      <label>纯伴奏</label>
+      <audio id="instAudio" controls></audio>
+      <label>调整原唱音量重新混音（不用重新分离）</label>
+      <input type="range" id="remixVocal" min="0" max="100" value="25">
+      <button class="ghost" id="remixBtn">按新比例混音</button>
+      <div class="dl">
+        <a id="dlMix" download>下载混音版 mp3</a>
+        <a id="dlInst" download>下载纯伴奏 mp3</a>
+        <a id="dlVoc" download>下载人声 mp3</a>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let password = localStorage.getItem("app_password") || "";
+let jobId = null, timer = null;
+
+async function api(path, opts = {}) {
+  opts.headers = Object.assign({}, opts.headers, {"X-App-Password": password});
+  let r = await fetch(path, opts);
+  if (r.status === 401) {
+    password = prompt("请输入访问密码") || "";
+    localStorage.setItem("app_password", password);
+    opts.headers["X-App-Password"] = password;
+    r = await fetch(path, opts);
+  }
+  return r;
+}
+
+async function loadDevice() {
+  try {
+    const d = await (await api("/api/device")).json();
+    $("deviceBadge").innerHTML = d.gpu_name
+      ? `GPU：${d.gpu_name} · 将用 <b>${d.chosen.toUpperCase()}</b> 执行`
+      : `无可用 GPU · 将用 <b>CPU</b> 执行（${d.cpu_cores} 核）`;
+    $("ffmpegBadge").textContent = d.ffmpeg ? "ffmpeg ✓" : "ffmpeg 缺失，请先安装";
+  } catch (e) { $("deviceBadge").textContent = "设备检测失败"; }
+}
+loadDevice();
+
+$("vocal").oninput = e => $("vocalVal").textContent = e.target.value + "%";
+
+$("start").onclick = async () => {
+  const fd = new FormData();
+  fd.append("url", $("url").value);
+  if ($("file").files[0]) fd.append("file", $("file").files[0]);
+  fd.append("vocal_percent", $("vocal").value);
+  fd.append("device", $("device").value);
+  fd.append("model", $("model").value);
+  $("start").disabled = true;
+  $("resultCard").style.display = "block";
+  $("players").style.display = "none";
+  $("status").className = ""; $("status").textContent = "提交中…";
+  try {
+    const r = await api("/api/jobs", {method: "POST", body: fd});
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || "提交失败");
+    jobId = data.job_id;
+    $("status").textContent = `任务已创建，用 ${data.device.toUpperCase()} 执行…`;
+    clearInterval(timer);
+    timer = setInterval(poll, 2000); poll();
+  } catch (e) {
+    $("status").className = "err"; $("status").textContent = e.message;
+    $("start").disabled = false;
+  }
+};
+
+async function poll() {
+  const st = await (await api(`/api/jobs/${jobId}`)).json();
+  if (st.state === "done") {
+    clearInterval(timer); $("start").disabled = false;
+    $("status").className = "done";
+    $("status").textContent = `完成（${(st.device || "").toUpperCase()} 执行）`;
+    const t = Date.now();
+    $("mixAudio").src = `/api/jobs/${jobId}/download/mix?t=${t}`;
+    $("instAudio").src = `/api/jobs/${jobId}/download/instrumental?t=${t}`;
+    $("dlMix").href = `/api/jobs/${jobId}/download/mix`;
+    $("dlInst").href = `/api/jobs/${jobId}/download/instrumental`;
+    $("dlVoc").href = `/api/jobs/${jobId}/download/vocals`;
+    $("mixPct").textContent = st.vocal_percent;
+    $("remixVocal").value = st.vocal_percent;
+    $("players").style.display = "block";
+  } else if (st.state === "error") {
+    clearInterval(timer); $("start").disabled = false;
+    $("status").className = "err"; $("status").textContent = st.message;
+  } else {
+    $("status").textContent = st.message || "处理中…";
+  }
+}
+
+$("remixBtn").onclick = async () => {
+  const fd = new FormData();
+  fd.append("vocal_percent", $("remixVocal").value);
+  await api(`/api/jobs/${jobId}/remix`, {method: "POST", body: fd});
+  $("mixPct").textContent = $("remixVocal").value;
+  $("mixAudio").src = `/api/jobs/${jobId}/download/mix?t=${Date.now()}`;
+};
+</script>
+</body>
+</html>
