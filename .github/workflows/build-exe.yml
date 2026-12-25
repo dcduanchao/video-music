@@ -1,0 +1,20 @@
+name: Build Windows exe (slim)
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build slim exe (components download on first run)
+        shell: cmd
+        run: call build_slim_exe.bat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vocal-separator-exe
+          path: dist/*.exe
