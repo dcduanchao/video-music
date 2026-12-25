@@ -3,13 +3,6 @@ setlocal EnableDelayedExpansion
 rem Vocal separator - Windows one-click start (auto CPU/GPU detection)
 cd /d "%~dp0"
 
-where python >nul 2>nul
-if errorlevel 1 (
-  echo Python not found. Install Python 3.10+ with "Add to PATH": https://www.python.org/downloads/
-  pause
-  exit /b 1
-)
-
 if exist "%USERPROFILE%\ffmpeg\bin\ffmpeg.exe" set "PATH=%USERPROFILE%\ffmpeg\bin;!PATH!"
 where ffmpeg >nul 2>nul
 if errorlevel 1 (
@@ -20,15 +13,24 @@ if errorlevel 1 (
   set "PATH=%~dp0tools\ffmpeg\bin;!PATH!"
 )
 
-if exist .venv\Scripts\python.exe (
-  .venv\Scripts\python.exe -m pip --version >nul 2>nul
+set PY=.venv\Scripts\python.exe
+rem WindowsApps can provide a python.exe shortcut even when Python is not on PATH.
+%PY% -m pip --version >nul 2>nul
+if errorlevel 1 (
+  echo Creating or repairing the project environment...
+  py -3 -c "import sys; sys.exit(sys.version_info < (3,10))" >nul 2>nul
+  if not errorlevel 1 (
+    py -3 -m venv .venv
+  ) else (
+    python -m venv .venv
+  )
+  %PY% -m pip --version >nul 2>nul
   if errorlevel 1 (
-    echo Broken venv, recreating...
-    rmdir /s /q .venv
+    echo Cannot create .venv. Close the old service and check Python 3.10+ and pip.
+    if /i not "%~1"=="--check" pause
+    exit /b 1
   )
 )
-if not exist .venv python -m venv .venv
-set PY=.venv\Scripts\python.exe
 echo Using Python:
 %PY% -c "import sys; print(sys.executable)"
 
@@ -37,7 +39,7 @@ call :pip_install -r requirements.txt
 %PY% setup_runtime.py
 if errorlevel 1 (
   echo Runtime check failed. Close any old server, check errors above and retry.
-  pause
+  if /i not "%~1"=="--check" pause
   exit /b 1
 )
 if /i "%~1"=="--check" exit /b 0
