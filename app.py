@@ -157,6 +157,8 @@ def fetch_source(jdir: Path, source: dict) -> Path:
     try:
         import extractor
         info = extractor.extract(url)
+        (jdir / "source_info.json").write_text(
+            json.dumps(info, ensure_ascii=False), encoding="utf-8")
         media_url = info.get("video_url") or info.get("music_url")
         if media_url:
             write_status(jdir, stage="downloading",
@@ -263,13 +265,64 @@ def to_mp3(src: Path, dest: Path):
                    check=True, timeout=300)
 
 
+def probe_media(media: Path) -> dict:
+    """ffprobe 拿时长/分辨率，失败不阻断。"""
+    info = {"source_file": media.name, "source_size": media.stat().st_size}
+    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    try:
+        r = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries",
+             "format=duration:stream=codec_type,width,height",
+             "-of", "json", str(media)],
+            capture_output=True, text=True, timeout=60)
+        data = json.loads(r.stdout or "{}")
+        info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+        for s in data.get("streams") or []:
+            if s.get("codec_type") == "video":
+                info["width"], info["height"] = s.get("width"), s.get("height")
+    except Exception:
+        pass
+    return info
+
+
+def find_source_file(jdir: Path) -> Path | None:
+    for pat in ["source.*", "upload_*"]:
+        for p in sorted(jdir.glob(pat)):
+            if p.suffix not in (".json",) and p.is_file():
+                return p
+    return None
+
+
 def run_worker(jdir: Path):
-    """子进程入口：真正干活。设备选择通过环境变量 CUDA_VISIBLE_DEVICES 控制。"""
+    """子进程入口：mode=parse 只下载原视频；mode=separate 用已下载的源分离；
+    mode=full 一步到位。设备选择通过 CUDA_VISIBLE_DEVICES 控制。"""
     try:
         job = json.loads((jdir / "job.json").read_text(encoding="utf-8"))
+        mode = job.get("mode", "full")
         write_status(jdir, state="running", stage="starting", message="开始处理",
                      device=job.get("device_resolved"))
-        media = fetch_source(jdir, job["source"])
+        if mode == "separate":
+            media = find_source_file(jdir)
+            if not media:
+                raise RuntimeError("源文件不存在，请先解析下载原视频")
+        else:
+            media = fetch_source(jdir, job["source"])
+        meta = probe_media(media)
+        info_file = jdir / "source_info.json"
+        if info_file.exists():
+            try:
+                saved = json.loads(info_file.read_text(encoding="utf-8"))
+                for k in ["title", "author", "cover_url", "via"]:
+                    if saved.get(k):
+                        meta[k] = saved[k]
+                if saved.get("duration"):
+                    meta["duration"] = saved["duration"]
+            except Exception:
+                pass
+        if mode == "parse":
+            write_status(jdir, state="parsed", stage="parsed",
+                         message="原视频已下载，可以下载原视频或继续分离", **meta)
+            return
         wav = extract_audio(jdir, media)
         inst, voc = separate(jdir, wav, job.get("model", "mdx"))
         write_status(jdir, stage="mixing", message="正在混音")
@@ -277,7 +330,7 @@ def run_worker(jdir: Path):
         to_mp3(inst, jdir / "instrumental.mp3")
         to_mp3(voc, jdir / "vocals.mp3")
         write_status(jdir, state="done", stage="done", message="完成",
-                     vocal_percent=job.get("vocal_percent", 25))
+                     vocal_percent=job.get("vocal_percent", 25), **meta)
     except Exception as e:
         write_status(jdir, state="error", stage="error", message=str(e))
 
@@ -349,6 +402,56 @@ def create_app():
         spawn_worker(jdir, resolved)
         return {"job_id": job_id, "device": resolved}
 
+    @app.post("/api/parse")
+    async def api_parse(
+        url: str = Form(""),
+        file: UploadFile | None = File(None),
+        x_app_password: str | None = Header(None),
+    ):
+        """第一步：解析地址并把原视频下载到服务器，之后可下载原视频/继续分离。"""
+        check_password(x_app_password)
+        if not url.strip() and (file is None or not file.filename):
+            raise HTTPException(400, "请粘贴链接或上传文件")
+        job_id = uuid.uuid4().hex[:12]
+        jdir = job_dir(job_id)
+        jdir.mkdir(parents=True, exist_ok=True)
+        if file is not None and file.filename:
+            safe = re.sub(r"[^\w.\-]", "_", Path(file.filename).name)
+            dest = jdir / f"upload_{safe}"
+            with open(dest, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+            source = {"type": "upload", "filename": dest.name}
+        else:
+            source = {"type": "url", "url": url.strip()}
+        job = {"mode": "parse", "source": source}
+        (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
+                                       encoding="utf-8")
+        write_status(jdir, state="queued", stage="queued", message="解析中")
+        spawn_worker(jdir, "cpu")
+        return {"job_id": job_id}
+
+    @app.post("/api/jobs/{job_id}/separate")
+    def api_separate(job_id: str, vocal_percent: float = Form(25),
+                     device: str = Form("auto"), model: str = Form("mdx"),
+                     x_app_password: str | None = Header(None)):
+        """第二步：用已下载的原视频继续分离，不重复下载。"""
+        check_password(x_app_password)
+        jdir = job_dir(job_id)
+        if not jdir.exists() or not find_source_file(jdir):
+            raise HTTPException(400, "原视频还没下载好，请先解析")
+        info = device_info()
+        resolved = info["chosen"] if device == "auto" else device
+        if resolved == "gpu" and info["chosen"] != "gpu":
+            resolved = "cpu"
+        job = {"mode": "separate", "vocal_percent": vocal_percent,
+               "device": device, "device_resolved": resolved, "model": model}
+        (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
+                                       encoding="utf-8")
+        write_status(jdir, state="queued", stage="queued", message="排队中",
+                     device=resolved)
+        spawn_worker(jdir, resolved)
+        return {"job_id": job_id, "device": resolved}
+
     @app.get("/api/jobs/{job_id}")
     def api_job(job_id: str, x_app_password: str | None = Header(None)):
         check_password(x_app_password)
@@ -377,6 +480,11 @@ def create_app():
     def api_download(job_id: str, kind: str,
                      x_app_password: str | None = Header(None)):
         check_password(x_app_password)
+        if kind == "original":
+            path = find_source_file(job_dir(job_id))
+            if not path:
+                raise HTTPException(404, "原视频还没下载好")
+            return FileResponse(path, filename=f"original-{job_id}{path.suffix}")
         names = {"mix": "mix.mp3", "instrumental": "instrumental.mp3",
                  "vocals": "vocals.mp3"}
         if kind not in names:
