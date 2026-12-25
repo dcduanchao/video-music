@@ -131,8 +131,9 @@ URL_RE = re.compile(r"https?://[^\s，。；、\"'<>]+")
 MEDIA_EXT = (".mp4", ".mp3", ".m4a", ".wav", ".flac", ".mov", ".webm", ".aac", ".ogg")
 
 
-def fetch_source(jdir: Path, source: dict) -> Path:
-    """返回本地媒体文件路径。source: {type: upload|url, ...}"""
+def fetch_source(jdir: Path, source: dict, extractor_mode: str = "auto") -> Path:
+    """返回本地媒体文件路径。extractor_mode: auto=本地优先失败调Vidoglo，
+    vidoglo=直接用Vidoglo解析，local=只用本地提取+yt-dlp。"""
     if source["type"] == "upload":
         return jdir / source["filename"]
     text = source.get("url", "")
@@ -153,29 +154,48 @@ def fetch_source(jdir: Path, source: dict) -> Path:
                 for chunk in r.iter_content(1024 * 256):
                     f.write(chunk)
         return dest
-    # 自研提取器优先：抖音多级降级（ttwid+分享页SSR/详情接口）、通用网页元数据
-    try:
-        import extractor
-        info = extractor.extract(url)
+    import extractor
+
+    def download_info(info: dict) -> Path | None:
         (jdir / "source_info.json").write_text(
             json.dumps(info, ensure_ascii=False), encoding="utf-8")
         media_url = info.get("video_url") or info.get("music_url")
-        if media_url:
-            write_status(jdir, stage="downloading",
-                         message=f"已提取直链（{info.get('via','')}）：{info.get('title','')[:40]}，下载中")
-            import requests
-            dest = jdir / "source.mp4"
-            referer = ("https://www.instagram.com/" if "instagram" in url
-                       else "https://www.douyin.com/")
-            with requests.get(media_url, stream=True, timeout=120,
-                              headers={"User-Agent": extractor.MOBILE_UA,
-                                       "Referer": referer}) as r:
-                r.raise_for_status()
-                with open(dest, "wb") as f:
-                    for chunk in r.iter_content(1024 * 256):
-                        f.write(chunk)
-            if dest.stat().st_size > 10000:
-                return dest
+        if not media_url:
+            return None
+        write_status(jdir, stage="downloading",
+                     message=f"已提取直链（{info.get('via','')}）：{str(info.get('title',''))[:40]}，下载中")
+        import requests
+        dest = jdir / "source.mp4"
+        if "twimg.com" in media_url or "x.com" in url or "twitter.com" in url:
+            referer, ua = "https://x.com/", extractor.DESKTOP_UA
+        elif "instagram" in url or "cdninstagram" in media_url:
+            referer, ua = "https://www.instagram.com/", extractor.MOBILE_UA
+        else:
+            referer, ua = "https://www.douyin.com/", extractor.MOBILE_UA
+        with requests.get(media_url, stream=True, timeout=180,
+                          headers={"User-Agent": ua,
+                                   "Referer": referer}) as r:
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(1024 * 256):
+                    f.write(chunk)
+        return dest if dest.stat().st_size > 10000 else None
+
+    def try_vidoglo() -> Path | None:
+        write_status(jdir, stage="downloading",
+                     message="本地获取不到，调用 Vidoglo 解析中…")
+        return download_info(extractor.extract_vidoglo(text))
+
+    if extractor_mode == "vidoglo":
+        dest = try_vidoglo()
+        if dest:
+            return dest
+        raise RuntimeError("Vidoglo 解析没拿到可下载的视频")
+    # 自研提取器优先：抖音多级降级、Instagram embed、通用网页元数据
+    try:
+        dest = download_info(extractor.extract(url))
+        if dest:
+            return dest
     except Exception as e:
         write_status(jdir, stage="downloading",
                      message=f"直连提取没成功（{e}），改用 yt-dlp 兜底")
@@ -205,15 +225,25 @@ def fetch_source(jdir: Path, source: dict) -> Path:
                                    "noplaylist": True, "quiet": True}) as ydl:
                 ydl.download([url])
         except Exception as e:
-            raise RuntimeError(download_fail_hint(str(e)))
+            ytdlp_error = str(e)
+        else:
+            ytdlp_error = None
     else:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if r.returncode != 0:
-            raise RuntimeError(download_fail_hint((r.stderr or r.stdout)[-500:]))
-    files = [p for p in jdir.glob("source.*") if p.suffix != ".json"]
-    if not files:
-        raise RuntimeError(download_fail_hint("yt-dlp 没有产出文件"))
-    return files[0]
+        ytdlp_error = None if r.returncode == 0 else (r.stderr or r.stdout)[-500:]
+    files = [p for p in jdir.glob("source.*")
+             if p.suffix != ".json" and p.stat().st_size > 10000]
+    if files and not ytdlp_error:
+        return files[0]
+    if extractor_mode == "auto":
+        try:
+            dest = try_vidoglo()
+            if dest:
+                return dest
+        except Exception as e:
+            raise RuntimeError(download_fail_hint(
+                f"yt-dlp: {ytdlp_error}；Vidoglo: {e}"))
+    raise RuntimeError(download_fail_hint(ytdlp_error or "yt-dlp 没有产出文件"))
 
 
 def download_fail_hint(detail: str) -> str:
@@ -326,7 +356,8 @@ def run_worker(jdir: Path):
             if not media:
                 raise RuntimeError("源文件不存在，请先解析下载原视频")
         else:
-            media = fetch_source(jdir, job["source"])
+            media = fetch_source(jdir, job["source"],
+                             job.get("extractor_mode", "auto"))
         meta = probe_media(media)
         info_file = jdir / "source_info.json"
         if info_file.exists():
@@ -425,6 +456,7 @@ def create_app():
     @app.post("/api/parse")
     async def api_parse(
         url: str = Form(""),
+        extractor_mode: str = Form("auto"),
         file: UploadFile | None = File(None),
         x_app_password: str | None = Header(None),
     ):
@@ -443,7 +475,8 @@ def create_app():
             source = {"type": "upload", "filename": dest.name}
         else:
             source = {"type": "url", "url": url.strip()}
-        job = {"mode": "parse", "source": source}
+        job = {"mode": "parse", "source": source,
+               "extractor_mode": extractor_mode}
         (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
                                        encoding="utf-8")
         write_status(jdir, state="queued", stage="queued", message="解析中")
