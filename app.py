@@ -179,13 +179,17 @@ def fetch_source(jdir: Path, source: dict) -> Path:
                      message=f"直连提取没成功（{e}），改用 yt-dlp 兜底")
     # 平台链接（B站/YouTube等）走 yt-dlp
     dest_tpl = str(jdir / "source.%(ext)s")
+    # 要原视频（不只是音频）：最佳视频+最佳音频合并成 mp4
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
-           "-f", "bestaudio/best", "-o", dest_tpl, url]
+           "-f", "bv*+ba/b", "--merge-output-format", "mp4",
+           "-o", dest_tpl, url]
     if getattr(sys, "frozen", False):
         # exe 里没有 yt_dlp 模块入口时用内置库调用
         try:
             import yt_dlp
-            with yt_dlp.YoutubeDL({"format": "bestaudio/best", "outtmpl": dest_tpl,
+            with yt_dlp.YoutubeDL({"format": "bv*+ba/b",
+                                   "merge_output_format": "mp4",
+                                   "outtmpl": dest_tpl,
                                    "noplaylist": True, "quiet": True}) as ydl:
                 ydl.download([url])
         except Exception as e:
