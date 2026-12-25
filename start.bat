@@ -1,4 +1,5 @@
 @echo off
+setlocal EnableDelayedExpansion
 rem Vocal separator - Windows one-click start (auto CPU/GPU detection)
 cd /d %~dp0
 
@@ -15,7 +16,7 @@ if errorlevel 1 (
     echo Downloading portable ffmpeg...
     powershell -Command "Invoke-WebRequest -Uri https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ffmpeg.zip; Expand-Archive ffmpeg.zip -DestinationPath tools -Force; Get-ChildItem tools -Directory | Where-Object Name -like 'ffmpeg-*' | Rename-Item -NewName ffmpeg; Remove-Item ffmpeg.zip"
   )
-  set PATH=%~dp0tools\ffmpeg\bin;%PATH%
+  set "PATH=%~dp0tools\ffmpeg\bin;!PATH!"
 )
 
 if exist .venv\Scripts\python.exe (
@@ -45,7 +46,7 @@ if errorlevel 1 (
 
 %PY% -c "import fastapi, uvicorn, multipart, requests, audio_separator; print('Dependencies OK')"
 if errorlevel 1 (
-  echo Dependencies incomplete. Check pip errors above (usually network), then run start.bat again.
+  echo Dependencies incomplete. Check pip errors above, then run start.bat again.
   pause
   exit /b 1
 )
