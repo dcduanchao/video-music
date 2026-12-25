@@ -17,9 +17,13 @@ chmod +x start.sh
 Windows：双击 `start.bat`（需先装 Python 3.10+ 并勾 Add to PATH；
 ffmpeg 没有会自动下载便携版）。
 
-启动脚本会自动检测 GPU 并安装对应版本（GPU 版 / CPU 版），
-首次运行装依赖要几分钟，之后直接启动。
-分离模型（约 64MB）首次分离时自动下载到 `models/`。
+启动脚本会检查 NVIDIA 驱动和显卡，实测 PyTorch 和 ONNX 的 CUDA 运算。
+如果缺少 GPU 运行库，会在项目的 `.venv` 中安装并复测，首次下载可能需要几 GB。
+没有可用 GPU 时使用 CPU，建议选 MDX。模型首次使用时下载到 `models/`。
+
+只检查和补装依赖时，先关闭旧服务，再运行 `start.bat --check` 或 `./start.sh --check`。
+启动时看到 `PyTorch CUDA: OK` 和 `ONNX CUDA: OK` 表示两个模型的 GPU 自检均通过。
+分离时页面会显示执行设备、已用时间和已完成的分段数。刷新同一标签页可以找回任务。
 
 环境变量：
 

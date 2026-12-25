@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
 rem Vocal separator - Windows one-click start (auto CPU/GPU detection)
-cd /d %~dp0
+cd /d "%~dp0"
 
 where python >nul 2>nul
 if errorlevel 1 (
@@ -10,6 +10,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
+if exist "%USERPROFILE%\ffmpeg\bin\ffmpeg.exe" set "PATH=%USERPROFILE%\ffmpeg\bin;!PATH!"
 where ffmpeg >nul 2>nul
 if errorlevel 1 (
   if not exist tools\ffmpeg\bin\ffmpeg.exe (
@@ -31,25 +32,15 @@ set PY=.venv\Scripts\python.exe
 echo Using Python:
 %PY% -c "import sys; print(sys.executable)"
 
-call :pip_install --upgrade pip
 call :pip_install -r requirements.txt
 
-where nvidia-smi >nul 2>nul
+%PY% setup_runtime.py
 if errorlevel 1 (
-  echo No NVIDIA GPU detected, installing CPU build
-  call :pip_install torch --index-url https://download.pytorch.org/whl/cpu
-  call :pip_install "audio-separator[cpu]"
-) else (
-  echo NVIDIA GPU detected, installing GPU build
-  call :pip_install "audio-separator[gpu]"
-)
-
-%PY% -c "import fastapi, uvicorn, multipart, requests, audio_separator; print('Dependencies OK')"
-if errorlevel 1 (
-  echo Dependencies incomplete. Check pip errors above, then run start.bat again.
+  echo Runtime check failed. Close any old server, check errors above and retry.
   pause
   exit /b 1
 )
+if /i "%~1"=="--check" exit /b 0
 
 if "%HOST%"=="" set HOST=0.0.0.0
 if "%PORT%"=="" set PORT=8790

@@ -59,6 +59,36 @@ def ffmpeg_bin() -> str:
 _device_cache = None
 
 
+def check_onnx_cuda():
+    """验证 MDX 能实际执行 CUDA 推理。仅枚举 provider 无法发现缺少的 DLL。"""
+    import numpy as np
+    import onnxruntime as ort
+    from onnx import TensorProto, helper
+
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        raise RuntimeError("ONNX Runtime 未安装 GPU 版")
+    if hasattr(ort, "preload_dlls"):
+        ort.preload_dlls()
+    def matrix(name):
+        return helper.make_tensor_value_info(name, TensorProto.FLOAT, [2, 2])
+    graph = helper.make_graph([helper.make_node("MatMul", ["x", "x"], ["y"])],
+                              "cuda_test", [matrix("x")], [matrix("y")])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    options = ort.SessionOptions()
+    options.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+    session = ort.InferenceSession(model.SerializeToString(), sess_options=options,
+                                   providers=["CUDAExecutionProvider"])
+    if "CUDAExecutionProvider" not in session.get_providers():
+        raise RuntimeError("ONNX 无法加载 CUDA 或 cuDNN")
+    session.run(None, {"x": np.eye(2, dtype=np.float32)})
+
+
+def resolve_device(info, device, model):
+    if device == "cpu" or not info["torch_cuda"]:
+        return "cpu"
+    return "gpu" if model == "roformer" or info["onnx_cuda"] else "cpu"
+
+
 def device_info() -> dict:
     global _device_cache
     if _device_cache is not None:
@@ -82,18 +112,22 @@ def device_info() -> dict:
         pass
     try:
         import torch
-        info["torch_cuda"] = bool(torch.cuda.is_available())
-        if info["torch_cuda"] and not info["gpu_name"]:
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"PyTorch {torch.__version__} 无法使用 CUDA")
+        x = torch.eye(2, device="cuda")
+        (x @ x).cpu()
+        info["torch_cuda"] = True
+        if not info["gpu_name"]:
             info["gpu_name"] = torch.cuda.get_device_name(0)
-    except Exception:
-        pass
-    try:
-        import onnxruntime as ort
-        info["onnx_cuda"] = "CUDAExecutionProvider" in ort.get_available_providers()
-    except Exception:
-        pass
-    if info["gpu_name"] and (info["torch_cuda"] or info["onnx_cuda"]):
-        info["chosen"] = "gpu"
+    except Exception as exc:
+        info["torch_error"] = str(exc)
+    if info["torch_cuda"]:
+        try:
+            check_onnx_cuda()
+            info["onnx_cuda"] = True
+        except Exception as exc:
+            info["onnx_error"] = str(exc)
+    info["chosen"] = resolve_device(info, "auto", "mdx")
     _device_cache = info
     return info
 
@@ -113,7 +147,16 @@ def write_status(jdir: Path, **kw):
             cur = {}
     cur.update(kw)
     cur["updated_at"] = time.time()
-    status_file.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+    tmp = status_file.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            tmp.replace(status_file)
+            break
+        except PermissionError:  # Windows 上读状态时文件可能短暂占用
+            if attempt == 4:
+                raise
+            time.sleep(0.02)
 
 
 def read_status(jdir: Path) -> dict:
@@ -124,6 +167,26 @@ def read_status(jdir: Path) -> dict:
         except Exception:
             pass
     return {"state": "unknown"}
+
+
+def job_status(jdir: Path) -> dict:
+    st = read_status(jdir)
+    if st.get("state") not in ("running", "queued"):
+        return st
+    st["elapsed"] = max(0, int(time.time() - st.get("started_at", st["updated_at"])))
+    if st.get("stage") != "separating":
+        return st
+    # audio-separator 把 tqdm 进度写到 stderr。只读本轮推理的末尾，避免显示上次的进度。
+    try:
+        with (jdir / "worker.log").open("rb") as log:
+            end = log.seek(0, os.SEEK_END)
+            log.seek(max(st.get("log_start", 0), end - 8192))
+            chunks = re.findall(rb"\|\s*(\d+)/(\d+)\s*\[", log.read())
+        if chunks:
+            st["completed"], st["total"] = map(int, chunks[-1])
+    except OSError:
+        pass
+    return st
 
 
 # ---------- 下载 / 抽音频 / 分离 / 混音 ----------
@@ -205,7 +268,7 @@ def fetch_source(jdir: Path, source: dict, extractor_mode: str = "auto") -> Path
     # 把浏览器导出的 cookies.txt 放到程序目录，或设 COOKIES_FILE 环境变量；
     # 也可设 COOKIES_FROM_BROWSER=chrome 直接读浏览器 cookies。
     cookies_args = []
-    cookies_file = os.environ.get("COOKIES_FILE") or str(APP_HOME / "cookies.txt")
+    cookies_file = os.environ.get("COOKIES_FILE") or str(BASE_DIR / "cookies.txt")
     if Path(cookies_file).exists():
         cookies_args = ["--cookies", cookies_file]
     elif os.environ.get("COOKIES_FROM_BROWSER"):
@@ -271,15 +334,20 @@ def extract_audio(jdir: Path, media: Path) -> Path:
 
 
 def separate(jdir: Path, wav: Path, model_key: str) -> tuple[Path, Path]:
-    write_status(jdir, stage="separating",
-                 message="正在分离人声和伴奏（首次运行要下载模型，稍等）")
+    filename = MODELS.get(model_key, MODELS["mdx"])
+    write_status(jdir, stage="loading", message="正在加载分离组件")
     from audio_separator.separator import Separator
     stems_dir = jdir / "stems"
     stems_dir.mkdir(exist_ok=True)
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
     sep = Separator(model_file_dir=str(MODELS_DIR), output_dir=str(stems_dir),
                     output_format="WAV")
-    sep.load_model(model_filename=MODELS.get(model_key, MODELS["mdx"]))
+    message = "正在加载模型" if (MODELS_DIR / filename).exists() else "首次使用，正在下载并加载模型"
+    write_status(jdir, stage="loading", message=message)
+    sep.load_model(model_filename=filename)
+    log = jdir / "worker.log"
+    write_status(jdir, stage="separating", message="正在分离人声和伴奏",
+                 log_start=log.stat().st_size if log.exists() else 0)
     outputs = sep.separate(str(wav))
     inst = voc = None
     for name in outputs:
@@ -350,6 +418,7 @@ def run_worker(jdir: Path):
         job = json.loads((jdir / "job.json").read_text(encoding="utf-8"))
         mode = job.get("mode", "full")
         write_status(jdir, state="running", stage="starting", message="开始处理",
+                     started_at=time.time(), mode=mode, model=job.get("model", "mdx"),
                      device=job.get("device_resolved"))
         if mode == "separate":
             media = find_source_file(jdir)
@@ -382,8 +451,10 @@ def run_worker(jdir: Path):
         to_mp3(voc, jdir / "vocals.mp3")
         write_status(jdir, state="done", stage="done", message="完成",
                      vocal_percent=job.get("vocal_percent", 25), **meta)
+    except KeyboardInterrupt:
+        write_status(jdir, state="error", stage="error", message="任务已中断，请重新尝试")
     except Exception as e:
-        write_status(jdir, state="error", stage="error", message=str(e))
+        write_status(jdir, state="error", stage="error", message=str(e) or type(e).__name__)
 
 
 def spawn_worker(jdir: Path, device: str):
@@ -396,8 +467,20 @@ def spawn_worker(jdir: Path, device: str):
         cmd = [sys.executable, "--worker", str(jdir)]
     else:
         cmd = [sys.executable, str(Path(__file__).resolve()), "--worker", str(jdir)]
-    log = open(jdir / "worker.log", "ab")
-    subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
+    try:
+        with (jdir / "worker.log").open("ab") as log:
+            process = subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
+    except OSError as exc:
+        write_status(jdir, state="error", stage="error", message=f"任务启动失败：{exc}")
+        raise
+
+    def watch_worker():
+        code = process.wait()
+        if code and read_status(jdir).get("state") in ("queued", "running"):
+            write_status(jdir, state="error", stage="error",
+                         message=f"处理进程已退出（{code}），请重试或查看 worker.log")
+
+    threading.Thread(target=watch_worker, daemon=True).start()
 
 
 # ---------- Web 服务 ----------
@@ -430,9 +513,7 @@ def create_app():
         if not url.strip() and (file is None or not file.filename):
             raise HTTPException(400, "请粘贴链接或上传文件")
         info = device_info()
-        resolved = info["chosen"] if device == "auto" else device
-        if resolved == "gpu" and info["chosen"] != "gpu":
-            resolved = "cpu"  # 没 GPU 环境时自动回落
+        resolved = resolve_device(info, device, model)
         job_id = uuid.uuid4().hex[:12]
         jdir = job_dir(job_id)
         jdir.mkdir(parents=True, exist_ok=True)
@@ -448,7 +529,7 @@ def create_app():
                "device": device, "device_resolved": resolved, "model": model}
         (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
                                        encoding="utf-8")
-        write_status(jdir, state="queued", stage="queued", message="排队中",
+        write_status(jdir, state="queued", stage="queued", mode="full", started_at=time.time(), message="排队中",
                      device=resolved)
         spawn_worker(jdir, resolved)
         return {"job_id": job_id, "device": resolved}
@@ -479,7 +560,7 @@ def create_app():
                "extractor_mode": extractor_mode}
         (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
                                        encoding="utf-8")
-        write_status(jdir, state="queued", stage="queued", message="解析中")
+        write_status(jdir, state="queued", stage="queued", mode="parse", started_at=time.time(), message="解析中")
         spawn_worker(jdir, "cpu")
         return {"job_id": job_id}
 
@@ -493,14 +574,13 @@ def create_app():
         if not jdir.exists() or not find_source_file(jdir):
             raise HTTPException(400, "原视频还没下载好，请先解析")
         info = device_info()
-        resolved = info["chosen"] if device == "auto" else device
-        if resolved == "gpu" and info["chosen"] != "gpu":
-            resolved = "cpu"
+        resolved = resolve_device(info, device, model)
         job = {"mode": "separate", "vocal_percent": vocal_percent,
                "device": device, "device_resolved": resolved, "model": model}
         (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
                                        encoding="utf-8")
         write_status(jdir, state="queued", stage="queued", message="排队中",
+                     mode="separate", started_at=time.time(), model=model,
                      device=resolved)
         spawn_worker(jdir, resolved)
         return {"job_id": job_id, "device": resolved}
@@ -511,7 +591,7 @@ def create_app():
         jdir = job_dir(job_id)
         if not jdir.exists():
             raise HTTPException(404, "任务不存在")
-        st = read_status(jdir)
+        st = job_status(jdir)
         st["job_id"] = job_id
         return st
 

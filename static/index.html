@@ -55,6 +55,7 @@
   .hint{font-size:13px;color:var(--muted);line-height:1.7}
   .hint a{color:var(--accent-dark)}
   .disabled-card{opacity:.5;pointer-events:none}
+  #progress{width:100%;accent-color:var(--accent)}
   .tabs{display:flex;gap:8px;margin-bottom:6px}
   .tab{flex:1;background:#f0f6fe;color:var(--muted);border:1px solid var(--border);
     border-radius:11px;padding:10px 6px;font-size:14px;cursor:pointer;
@@ -122,7 +123,8 @@
         </select></div>
     </div>
     <button id="sepBtn" disabled>开始分离</button>
-    <div id="sepStatus" style="margin-top:12px"></div>
+    <div id="sepStatus" role="status" style="margin-top:12px">请先完成第一步解析，完成后即可分离。</div>
+    <progress id="progress" hidden></progress>
     <div id="players" style="display:none">
       <label>混音版（原唱 <span id="mixPct"></span>%）</label>
       <audio id="mixAudio" controls></audio>
@@ -143,7 +145,12 @@
 <script>
 const $ = id => document.getElementById(id);
 let password = localStorage.getItem("app_password") || "";
-let jobId = null, timer = null, sepTimer = null, extractorMode = "auto";
+let jobId = location.hash.match(/^#job=([a-f0-9]{12})$/)?.[1] || sessionStorage.getItem("jobId");
+let timer, extractorMode = "auto";
+if (location.hash.startsWith("#job=")) {
+  history.replaceState(null, "", location.pathname + location.search);
+  if (jobId) sessionStorage.setItem("jobId", jobId);
+}
 document.querySelectorAll(".tab").forEach(tab => {
   tab.onclick = () => {
     document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
@@ -167,9 +174,18 @@ async function api(path, opts = {}) {
 async function loadDevice() {
   try {
     const d = await (await api("/api/device")).json();
-    $("deviceBadge").innerHTML = d.gpu_name
-      ? `GPU：${d.gpu_name} · 将用 <b>${d.chosen.toUpperCase()}</b> 执行`
-      : `无可用 GPU · 将用 <b>CPU</b> 执行（${d.cpu_cores} 核）`;
+    const renderDevice = () => {
+      const mdx = $("model").value === "mdx";
+      const gpu = d.torch_cuda && (!mdx || d.onnx_cuda);
+      const cpu = $("device").value === "cpu";
+      const reason = !d.torch_cuda ? "PyTorch CUDA 不可用" : "ONNX CUDA 不可用";
+      $("deviceBadge").textContent = (d.gpu_name || "未检测到 NVIDIA GPU") +
+        (gpu && !cpu ? " · 使用 GPU" : " · 使用 CPU") +
+        (d.gpu_name && !cpu && !gpu ? "（" + reason + "，请重新运行启动脚本）" : "") +
+        (!mdx && (cpu || !gpu) ? " · RoFormer 在 CPU 上较慢，建议选 MDX" : "");
+    };
+    $("model").onchange = $("device").onchange = renderDevice;
+    renderDevice();
     $("ffmpegBadge").textContent = d.ffmpeg ? "ffmpeg ✓" : "ffmpeg 缺失，请先安装";
   } catch (e) { $("deviceBadge").textContent = "设备检测失败"; }
 }
@@ -181,12 +197,21 @@ const fmtSize = b => b ? (b/1048576).toFixed(1) + " MB" : "";
 
 // 第一步：解析并下载原视频
 $("parseBtn").onclick = async () => {
+  clearTimeout(timer);
+  sessionStorage.removeItem("jobId");
+  jobId = null;
   const fd = new FormData();
   fd.append("url", $("url").value);
   fd.append("extractor_mode", extractorMode);
   if ($("file").files[0]) fd.append("file", $("file").files[0]);
   $("parseBtn").disabled = true;
   $("parsed").style.display = "none";
+  $("players").style.display = $("cover").style.display = $("preview").style.display = "none";
+  $("preview").removeAttribute("src");
+  $("preview").load();
+  $("sepStatus").className = "";
+  $("progress").hidden = true;
+  $("sepStatus").textContent = "第一步解析完成后即可分离。";
   $("sepCard").classList.add("disabled-card");
   $("sepBtn").disabled = true;
   $("status").className = ""; $("status").textContent = "解析中…";
@@ -195,18 +220,15 @@ $("parseBtn").onclick = async () => {
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || "解析失败");
     jobId = data.job_id;
-    clearInterval(timer);
-    timer = setInterval(pollParse, 1500); pollParse();
+    sessionStorage.setItem("jobId", jobId);
+    pollJob(false);
   } catch (e) {
     $("status").className = "err"; $("status").textContent = e.message;
     $("parseBtn").disabled = false;
   }
 };
 
-async function pollParse() {
-  const st = await (await api(`/api/jobs/${jobId}`)).json();
-  if (st.state === "parsed" || st.state === "done") {
-    clearInterval(timer); $("parseBtn").disabled = false;
+function showSource(st) {
     $("status").className = "done";
     $("status").textContent = "原视频已下载好，可以下载原视频，或继续第二步分离。";
     $("metaTitle").textContent = st.title || st.source_file || "原视频";
@@ -223,14 +245,7 @@ async function pollParse() {
     if (st.width) { $("preview").src = orig; $("preview").style.display = "block"; }
     $("parsed").style.display = "block";
     $("sepCard").classList.remove("disabled-card");
-    $("sepBtn").disabled = false;
-    $("sepCard").scrollIntoView({behavior: "smooth", block: "nearest"});
-  } else if (st.state === "error") {
-    clearInterval(timer); $("parseBtn").disabled = false;
-    $("status").className = "err"; $("status").textContent = st.message;
-  } else {
-    $("status").textContent = st.message || "解析下载中…";
-  }
+    $("sepStatus").textContent = "";
 }
 
 // 第二步：分离
@@ -240,6 +255,7 @@ $("sepBtn").onclick = async () => {
   fd.append("device", $("device").value);
   fd.append("model", $("model").value);
   $("sepBtn").disabled = true;
+  $("parseBtn").disabled = true;
   $("players").style.display = "none";
   $("sepStatus").className = ""; $("sepStatus").textContent = "提交中…";
   try {
@@ -247,18 +263,61 @@ $("sepBtn").onclick = async () => {
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || "提交失败");
     $("sepStatus").textContent = `分离中，用 ${data.device.toUpperCase()} 执行…`;
-    clearInterval(sepTimer);
-    sepTimer = setInterval(pollSep, 2000); pollSep();
+    pollJob(true);
   } catch (e) {
     $("sepStatus").className = "err"; $("sepStatus").textContent = e.message;
-    $("sepBtn").disabled = false;
+    $("parseBtn").disabled = $("sepBtn").disabled = false;
   }
 };
 
-async function pollSep() {
-  const st = await (await api(`/api/jobs/${jobId}`)).json();
+async function pollJob(separating, restoring = false) {
+  const id = jobId;
+  let st;
+  try {
+    const r = await api(`/api/jobs/${id}`, {cache:"no-store", signal:AbortSignal.timeout?.(15000)});
+    if (id !== jobId) return;
+    if (r.status === 404 || r.status === 401) {
+      sessionStorage.removeItem("jobId");
+      $("status").textContent = r.status === 404 ? "任务已失效，请重新解析。" : "访问密码错误，请重新解析。";
+      $("parseBtn").disabled = false;
+      $("progress").hidden = true;
+      return;
+    }
+    if (!r.ok) throw new Error();
+    st = await r.json();
+  } catch {
+    if (id !== jobId) return;
+    $(separating ? "sepStatus" : "status").textContent = "暂时无法获取进度，正在重连…";
+    $("parseBtn").disabled = false;
+    timer = setTimeout(() => pollJob(separating, restoring), 3000);
+    return;
+  }
+  if (id !== jobId) return;
+  if (restoring) {
+    separating = st.mode === "separate" || st.state === "done" || !!(st.source_file && st.device);
+    if (separating && st.source_file) showSource(st);
+    if (st.model) {
+      $("model").value = st.model;
+      $("model").dispatchEvent(new Event("change"));
+    }
+  }
+  const busy = !["done","parsed","error"].includes(st.state);
+  $("parseBtn").disabled = busy;
+  $("sepBtn").disabled = busy || !st.source_file;
+  const bar = $("progress");
+  bar.hidden = !busy || !separating;
+  if (st.state === "parsed") {
+    showSource(st);
+    $("sepCard").scrollIntoView({behavior:"smooth", block:"nearest"});
+    return;
+  }
+  const status = $(separating ? "sepStatus" : "status");
+  if (st.state === "error") {
+    status.className = "err";
+    status.textContent = st.message;
+    return;
+  }
   if (st.state === "done") {
-    clearInterval(sepTimer); $("sepBtn").disabled = false;
     $("sepStatus").className = "done";
     $("sepStatus").textContent = `分离完成（${(st.device || "").toUpperCase()} 执行）`;
     const t = Date.now();
@@ -270,12 +329,24 @@ async function pollSep() {
     $("mixPct").textContent = st.vocal_percent;
     $("remixVocal").value = st.vocal_percent;
     $("players").style.display = "block";
-  } else if (st.state === "error") {
-    clearInterval(sepTimer); $("sepBtn").disabled = false;
-    $("sepStatus").className = "err"; $("sepStatus").textContent = st.message;
-  } else {
-    $("sepStatus").textContent = st.message || "分离中…";
+    return;
   }
+  const parts = [st.message || "正在获取进度…"];
+  if (st.device) parts.push(st.device.toUpperCase());
+  if (st.total) {
+    bar.max = st.total;
+    bar.value = st.completed;
+    parts.push(`${st.completed}/${st.total} 段（${Math.floor(100*st.completed/st.total)}%）`);
+  } else bar.removeAttribute("value");
+  if (st.elapsed != null) parts.push("已用时 " + (fmtDur(st.elapsed) || "0:00"));
+  status.textContent = parts.join(" · ");
+  timer = setTimeout(() => pollJob(separating), 1500);
+}
+
+if (jobId) {
+  $("parseBtn").disabled = true;
+  $("status").textContent = "正在恢复任务…";
+  pollJob(false, true);
 }
 
 $("remixBtn").onclick = async () => {

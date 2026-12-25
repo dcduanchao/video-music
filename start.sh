@@ -26,19 +26,9 @@ pip_install() {
   fi
 }
 
-pip_install --upgrade pip
 pip_install -r requirements.txt
-
-if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1; then
-  echo "检测到 NVIDIA GPU：$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)，装 GPU 版"
-  pip_install "audio-separator[gpu]"
-else
-  echo "没检测到 NVIDIA GPU，装 CPU 版（torch 用 CPU 源，体积小很多）"
-  pip_install torch --index-url https://download.pytorch.org/whl/cpu
-  pip_install "audio-separator[cpu]"
-fi
-
-$PY -c "import fastapi, uvicorn, multipart, requests, audio_separator; print('依赖自检通过')"
+$PY setup_runtime.py
+if [ "${1:-}" = "--check" ]; then exit 0; fi
 
 # HOST=0.0.0.0 表示局域网/公网可访问；只想本机用改成 127.0.0.1
 # 公网暴露时务必设密码：export APP_PASSWORD=你的密码
