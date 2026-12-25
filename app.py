@@ -584,7 +584,20 @@ def main():
     info = device_info()
     print(f"设备检测：GPU={info['gpu_name'] or '无'} 选用={info['chosen'].upper()} "
           f"CPU核心={info['cpu_cores']} ffmpeg={'有' if info['ffmpeg'] else '缺失!'}")
-    print(f"打开浏览器访问 http://127.0.0.1:{PORT}")
+    print(f"本机访问 http://127.0.0.1:{PORT}")
+    if HOST == "0.0.0.0":
+        import socket
+        try:
+            ips = sorted({a[4][0] for a in socket.getaddrinfo(
+                socket.gethostname(), None, socket.AF_INET)})
+        except Exception:
+            ips = []
+        for ip in ips:
+            if not ip.startswith("127."):
+                print(f"局域网访问 http://{ip}:{PORT}")
+        if not APP_PASSWORD:
+            print("提醒：局域网可访问且未设密码，同一网络的人都能用；"
+                  "设 APP_PASSWORD 环境变量可加访问密码")
     if os.environ.get("OPEN_BROWSER", "1") == "1":
         threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
     import uvicorn
