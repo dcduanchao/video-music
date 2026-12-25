@@ -165,6 +165,38 @@ def extract_douyin(url: str) -> dict:
     raise RuntimeError("抖音直连提取失败（" + "；".join(errors) + "）")
 
 
+# ---------- Instagram ----------
+def extract_instagram(url: str) -> dict:
+    """IG 匿名提取：embed 页里嵌着 video_url（多层转义），解开就是 CDN 直链。
+    yt-dlp 对 IG 经常要求登录，这个免登录路线优先。"""
+    m = re.search(r"instagram\.com/(?:reel|reels|p|tv)/([\w-]+)", url)
+    if not m:
+        raise RuntimeError("没能从链接里解析出 Instagram 作品 ID")
+    code = m.group(1)
+    import html as html_mod
+    r = requests.get(f"https://www.instagram.com/reel/{code}/embed/captioned/",
+                     headers={"User-Agent": MOBILE_UA}, timeout=20)
+    if r.status_code != 200:
+        raise RuntimeError(f"Instagram embed 页 HTTP {r.status_code}")
+    mp4s = re.findall(r"https:[^\"' ]+\.mp4[^\"' ]*", r.text)
+    if not mp4s:
+        raise RuntimeError("Instagram embed 页没找到视频直链（可能是私密账号或图文帖）")
+    video_url = (mp4s[0].replace("\\", "")
+                 .replace("u00253D", "%3D").replace("u0026", "&"))
+    video_url = html_mod.unescape(video_url)
+    author = re.search(r'\\"username\\":\\"([^\\"]+)', r.text)
+    cover = re.search(r'\\"display_url\\":\\"(https:[^\\"]+)', r.text)
+    return {
+        "title": f"Instagram Reel {code}",
+        "author": author.group(1) if author else "",
+        "duration": None,
+        "video_url": video_url,
+        "music_url": None,
+        "cover_url": (cover.group(1).replace("\\", "") if cover else None),
+        "via": "Instagram embed",
+    }
+
+
 # ---------- 通用网页 ----------
 def extract_generic(url: str) -> dict | None:
     """og:video / twitter:player:stream / <video src> 元数据。"""
@@ -188,9 +220,11 @@ def extract_generic(url: str) -> dict | None:
 
 
 def extract(url: str) -> dict:
-    """入口：抖音走专用多级降级，其它站点先试网页元数据。"""
+    """入口：抖音/Instagram 走专用路线，其它站点先试网页元数据。"""
     if is_douyin(url):
         return extract_douyin(url)
+    if "instagram.com" in url:
+        return extract_instagram(url)
     result = extract_generic(url)
     if result:
         return result
