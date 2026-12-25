@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>视频提取 · 伴奏分离</title>
+<title>音视频伴奏分离</title>
 <style>
   :root{--bg:#eaf2fd;--card:#ffffff;--text:#1e2a3a;--muted:#6b7d94;
     --accent:#3b82f6;--accent-dark:#2563eb;--accent-soft:#dbeafe;
@@ -64,12 +64,17 @@
   .tab.active{background:linear-gradient(180deg,#60a5fa,var(--accent));color:#fff;
     border-color:var(--accent);box-shadow:0 3px 10px rgba(59,130,246,.3)}
   .tab small{display:block;font-size:11px;opacity:.85;margin-top:2px}
+  .sources{display:flex;gap:8px;margin-bottom:16px}
+  .sources button{margin:0;padding:11px 6px;font-weight:600}
+  .sources button[aria-pressed=false]{background:#f0f6fe;color:#456283;box-shadow:none}
+  #audioName{overflow-wrap:anywhere;margin-top:10px}
+  #sepStatus:empty{display:none}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>视频提取 · 伴奏分离</h1>
-  <div class="sub">第一步输入地址解析下载原视频，第二步继续分离伴奏、降低原唱。</div>
+  <h1>音视频伴奏分离</h1>
+  <div class="sub">上传音频或提取视频中的声音，分离人声与伴奏，自由调整原唱音量。</div>
 
   <div class="card">
     <span class="badge" id="deviceBadge">设备检测中…</span>
@@ -77,16 +82,26 @@
   </div>
 
   <div class="card">
-    <div class="step">第一步 · 输入地址</div>
-    <div class="tabs">
-      <div class="tab active" data-mode="auto">自动<small>本地优先，失败调 Vidoglo</small></div>
-      <div class="tab" data-mode="vidoglo">Vidoglo 页签<small>直接用 Vidoglo 解析</small></div>
-      <div class="tab" data-mode="local">仅本地<small>不调用第三方</small></div>
+    <div class="sources" role="group" aria-label="选择来源">
+      <button id="videoMode" aria-pressed="true">视频链接或文件</button>
+      <button id="audioMode" aria-pressed="false">上传音频</button>
     </div>
-    <label>视频链接（抖音分享文案整段粘贴也行）</label>
-    <textarea id="url" placeholder="例如：https://v.douyin.com/xxxx/ 或整段分享文案"></textarea>
-    <label>或上传视频/音频文件</label>
+    <div id="videoFields">
+      <div class="step">第一步 · 输入地址或选择文件</div>
+      <div class="tabs">
+        <div class="tab active" data-mode="auto">自动<small>本地优先，失败调 Vidoglo</small></div>
+        <div class="tab" data-mode="vidoglo">Vidoglo 页签<small>直接用 Vidoglo 解析</small></div>
+        <div class="tab" data-mode="local">仅本地<small>不调用第三方</small></div>
+      </div>
+      <label for="url">视频链接（抖音分享文案整段粘贴也行）</label>
+      <textarea id="url" placeholder="例如：https://v.douyin.com/xxxx/ 或整段分享文案"></textarea>
+    </div>
+    <label id="fileLabel" for="file">或上传视频 / 音频文件（选音频可直接分离）</label>
     <input type="file" id="file" accept="video/*,audio/*">
+    <div id="audioSource" hidden>
+      <div class="hint" id="audioName"></div>
+      <audio id="originalAudio" controls preload="metadata" aria-label="原音试听" hidden></audio>
+    </div>
     <button id="parseBtn">确定 · 解析并下载原视频</button>
     <div id="status" style="margin-top:12px"></div>
     <div id="parsed" style="display:none;margin-top:14px">
@@ -105,8 +120,8 @@
   </div>
 
   <div class="card disabled-card" id="sepCard">
-    <div class="step">第二步 · 分离伴奏</div>
-    <label>原唱音量：<span id="vocalVal">25%</span>
+    <div class="step" id="sepTitle">第二步 · 分离伴奏</div>
+    <label for="vocal">原唱音量：<span id="vocalVal">25%</span>
       <span class="hint">（0% = 纯伴奏，100% = 原唱原音量）</span></label>
     <input type="range" id="vocal" min="0" max="100" value="25">
     <div class="row">
@@ -130,9 +145,10 @@
       <audio id="mixAudio" controls></audio>
       <label>纯伴奏</label>
       <audio id="instAudio" controls></audio>
-      <label>调整原唱音量重新混音（不用重新分离）</label>
+      <label for="remixVocal">调整原唱音量：<span id="remixVal">25%</span>（不用重新分离）</label>
       <input type="range" id="remixVocal" min="0" max="100" value="25">
       <button class="ghost" id="remixBtn">按新比例混音</button>
+      <span id="remixStatus" class="hint" role="status"></span>
       <div class="dl">
         <a id="dlMix" download>下载混音版 mp3</a>
         <a id="dlInst" class="alt" download>下载纯伴奏 mp3</a>
@@ -192,28 +208,98 @@ async function loadDevice() {
 loadDevice();
 
 $("vocal").oninput = e => $("vocalVal").textContent = e.target.value + "%";
+$("remixVocal").oninput = e => $("remixVal").textContent = e.target.value + "%";
 const fmtDur = s => s ? `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,"0")}` : "";
 const fmtSize = b => b ? (b/1048576).toFixed(1) + " MB" : "";
 
-// 第一步：解析并下载原视频
-$("parseBtn").onclick = async () => {
+const audioExtensions = [".mp3",".wav",".flac",".m4a",".aac",".ogg",".opus",".wma",".aiff",".aif",".alac",".ape",".amr",".mka"];
+const audioAccept = ["audio/*", ...audioExtensions].join(",");
+const isAudioName = name => audioExtensions.some(ext => name.toLowerCase().endsWith(ext));
+let audioMode = false, previewUrl = null;
+setMode(false);
+
+function setBusy(busy) {
+  for (const id of ["file","url","videoMode","audioMode","parseBtn","vocal","device","model","remixBtn","remixVocal"]) {
+    $(id).disabled = busy;
+  }
+  $("sepBtn").disabled = busy || $("sepCard").classList.contains("disabled-card");
+}
+
+function setMode(audio) {
+  audioMode = audio;
+  $("audioMode").setAttribute("aria-pressed", audio);
+  $("videoMode").setAttribute("aria-pressed", !audio);
+  $("videoFields").hidden = $("parseBtn").hidden = audio;
+  $("audioSource").hidden = !audio;
+  $("file").accept = audio ? audioAccept : "video/*," + audioAccept;
+  $("fileLabel").textContent = audio ? "选择音频文件（MP3、WAV、FLAC、M4A 等）" : "或上传视频 / 音频文件（选音频可直接分离）";
+  $("sepTitle").textContent = audio ? "分离伴奏 · 降低原唱" : "第二步 · 分离伴奏";
+  $("sepBtn").textContent = audio ? "开始分离并降低原唱" : "开始分离";
+  $("sepStatus").textContent = audio ? "请先选择音频文件。" : "请先完成第一步解析，完成后即可分离。";
+}
+
+function clearJob() {
   clearTimeout(timer);
   sessionStorage.removeItem("jobId");
+  sessionStorage.removeItem("audioJobId");
   jobId = null;
+  for (const id of ["preview","originalAudio","mixAudio","instAudio"]) {
+    $(id).removeAttribute("src");
+    $(id).load();
+  }
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = null;
+  $("originalAudio").hidden = true;
+  $("audioName").textContent = $("status").textContent = $("remixStatus").textContent = "";
+  $("parsed").style.display = $("players").style.display = "none";
+  $("cover").style.display = $("preview").style.display = "none";
+  $("status").className = $("sepStatus").className = "";
+  $("progress").hidden = true;
+  $("sepCard").classList.add("disabled-card");
+  setBusy(false);
+}
+
+function showAudio(name, src) {
+  $("audioName").textContent = name;
+  $("originalAudio").src = src;
+  $("originalAudio").hidden = false;
+  $("sepCard").classList.remove("disabled-card");
+  $("sepStatus").textContent = "";
+}
+
+function switchMode(audio) {
+  if (audio === audioMode) return;
+  $("file").value = "";
+  clearJob();
+  setMode(audio);
+}
+$("audioMode").onclick = () => switchMode(true);
+$("videoMode").onclick = () => switchMode(false);
+$("file").onchange = () => {
+  const file = $("file").files[0];
+  clearJob();
+  const isAudio = file && (file.type.startsWith("audio/") || isAudioName(file.name));
+  setMode(audioMode || !!isAudio);
+  if (!file || !audioMode) return;
+  if (!isAudio || !file.size) {
+    $("status").className = "err";
+    $("status").textContent = !file.size ? "文件为空，请重新选择。" : "请选择音频文件，或切换到视频模式。";
+    return;
+  }
+  previewUrl = URL.createObjectURL(file);
+  showAudio(file.name + " · " + fmtSize(file.size), previewUrl);
+  setBusy(false);
+};
+
+// 视频先解析，音频直接使用下方的分离按钮。
+$("parseBtn").onclick = async () => {
+  clearJob();
   const fd = new FormData();
   fd.append("url", $("url").value);
   fd.append("extractor_mode", extractorMode);
   if ($("file").files[0]) fd.append("file", $("file").files[0]);
-  $("parseBtn").disabled = true;
-  $("parsed").style.display = "none";
-  $("players").style.display = $("cover").style.display = $("preview").style.display = "none";
-  $("preview").removeAttribute("src");
-  $("preview").load();
-  $("sepStatus").className = "";
-  $("progress").hidden = true;
+  setBusy(true);
   $("sepStatus").textContent = "第一步解析完成后即可分离。";
-  $("sepCard").classList.add("disabled-card");
-  $("sepBtn").disabled = true;
   $("status").className = ""; $("status").textContent = "解析中…";
   try {
     const r = await api("/api/parse", {method: "POST", body: fd});
@@ -224,7 +310,7 @@ $("parseBtn").onclick = async () => {
     pollJob(false);
   } catch (e) {
     $("status").className = "err"; $("status").textContent = e.message;
-    $("parseBtn").disabled = false;
+    setBusy(false);
   }
 };
 
@@ -254,19 +340,31 @@ $("sepBtn").onclick = async () => {
   fd.append("vocal_percent", $("vocal").value);
   fd.append("device", $("device").value);
   fd.append("model", $("model").value);
-  $("sepBtn").disabled = true;
-  $("parseBtn").disabled = true;
+  const upload = audioMode && !jobId;
+  if (upload) fd.append("file", $("file").files[0]);
+  setBusy(true);
+  $("originalAudio").pause();
+  $("preview").pause();
+  $("mixAudio").pause();
+  $("instAudio").pause();
   $("players").style.display = "none";
-  $("sepStatus").className = ""; $("sepStatus").textContent = "提交中…";
+  $("remixStatus").textContent = "";
+  $("sepStatus").className = ""; $("sepStatus").textContent = upload ? "正在上传音频…" : "提交中…";
   try {
-    const r = await api(`/api/jobs/${jobId}/separate`, {method: "POST", body: fd});
+    const path = upload ? "/api/jobs" : `/api/jobs/${jobId}/separate`;
+    const r = await api(path, {method: "POST", body: fd});
     const data = await r.json();
     if (!r.ok) throw new Error(data.detail || "提交失败");
+    if (upload) {
+      jobId = data.job_id;
+      sessionStorage.setItem("jobId", jobId);
+      sessionStorage.setItem("audioJobId", jobId);
+    }
     $("sepStatus").textContent = `分离中，用 ${data.device.toUpperCase()} 执行…`;
     pollJob(true);
   } catch (e) {
     $("sepStatus").className = "err"; $("sepStatus").textContent = e.message;
-    $("parseBtn").disabled = $("sepBtn").disabled = false;
+    setBusy(false);
   }
 };
 
@@ -277,10 +375,11 @@ async function pollJob(separating, restoring = false) {
     const r = await api(`/api/jobs/${id}`, {cache:"no-store", signal:AbortSignal.timeout?.(15000)});
     if (id !== jobId) return;
     if (r.status === 404 || r.status === 401) {
-      sessionStorage.removeItem("jobId");
-      $("status").textContent = r.status === 404 ? "任务已失效，请重新解析。" : "访问密码错误，请重新解析。";
-      $("parseBtn").disabled = false;
-      $("progress").hidden = true;
+      clearJob();
+      $("file").value = "";
+      setMode(audioMode);
+      $("status").className = "err";
+      $("status").textContent = r.status === 404 ? "任务已失效，请重新选择文件或链接。" : "访问密码错误，请重试。";
       return;
     }
     if (!r.ok) throw new Error();
@@ -288,26 +387,30 @@ async function pollJob(separating, restoring = false) {
   } catch {
     if (id !== jobId) return;
     $(separating ? "sepStatus" : "status").textContent = "暂时无法获取进度，正在重连…";
-    $("parseBtn").disabled = false;
+    setBusy(false);
+    $("sepBtn").disabled = true;
     timer = setTimeout(() => pollJob(separating, restoring), 3000);
     return;
   }
   if (id !== jobId) return;
   if (restoring) {
-    separating = st.mode === "separate" || st.state === "done" || !!(st.source_file && st.device);
-    if (separating && st.source_file) showSource(st);
+    separating = ["full","separate"].includes(st.mode) || st.state === "done" || !!(st.source_file && st.device);
+    if (sessionStorage.getItem("audioJobId") === id || (st.source_file?.startsWith("upload_") && isAudioName(st.source_file))) {
+      setMode(true);
+      $("status").textContent = "";
+      showAudio(st.source_file?.replace(/^upload_/, "") || "已上传的音频", `/api/jobs/${id}/download/original`);
+    } else if (separating && st.source_file) showSource(st);
     if (st.model) {
       $("model").value = st.model;
       $("model").dispatchEvent(new Event("change"));
     }
   }
   const busy = !["done","parsed","error"].includes(st.state);
-  $("parseBtn").disabled = busy;
-  $("sepBtn").disabled = busy || !st.source_file;
+  if (st.state === "parsed" && !audioMode) showSource(st);
+  setBusy(busy);
   const bar = $("progress");
   bar.hidden = !busy || !separating;
   if (st.state === "parsed") {
-    showSource(st);
     $("sepCard").scrollIntoView({behavior:"smooth", block:"nearest"});
     return;
   }
@@ -323,11 +426,10 @@ async function pollJob(separating, restoring = false) {
     const t = Date.now();
     $("mixAudio").src = `/api/jobs/${jobId}/download/mix?t=${t}`;
     $("instAudio").src = `/api/jobs/${jobId}/download/instrumental?t=${t}`;
-    $("dlMix").href = `/api/jobs/${jobId}/download/mix`;
+    $("dlMix").href = $("mixAudio").src;
     $("dlInst").href = `/api/jobs/${jobId}/download/instrumental`;
     $("dlVoc").href = `/api/jobs/${jobId}/download/vocals`;
-    $("mixPct").textContent = st.vocal_percent;
-    $("remixVocal").value = st.vocal_percent;
+    showMixPercent(st.vocal_percent);
     $("players").style.display = "block";
     return;
   }
@@ -344,17 +446,37 @@ async function pollJob(separating, restoring = false) {
 }
 
 if (jobId) {
-  $("parseBtn").disabled = true;
+  setBusy(true);
   $("status").textContent = "正在恢复任务…";
   pollJob(false, true);
+}
+
+function showMixPercent(percent) {
+  $("mixPct").textContent = percent;
+  $("vocal").value = $("remixVocal").value = percent;
+  $("vocalVal").textContent = $("remixVal").textContent = percent + "%";
 }
 
 $("remixBtn").onclick = async () => {
   const fd = new FormData();
   fd.append("vocal_percent", $("remixVocal").value);
-  await api(`/api/jobs/${jobId}/remix`, {method: "POST", body: fd});
-  $("mixPct").textContent = $("remixVocal").value;
-  $("mixAudio").src = `/api/jobs/${jobId}/download/mix?t=${Date.now()}`;
+  setBusy(true);
+  $("remixStatus").className = "hint";
+  $("remixStatus").textContent = "正在混音…";
+  try {
+    const r = await api(`/api/jobs/${jobId}/remix`, {method: "POST", body: fd});
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || "混音失败");
+    showMixPercent(data.vocal_percent);
+    $("mixAudio").src = `/api/jobs/${jobId}/download/mix?t=${Date.now()}`;
+    $("dlMix").href = $("mixAudio").src;
+    $("remixStatus").textContent = "已更新混音，可试听或下载。";
+  } catch (e) {
+    $("remixStatus").className = "err";
+    $("remixStatus").textContent = e.message;
+  } finally {
+    setBusy(false);
+  }
 };
 </script>
 </body>
