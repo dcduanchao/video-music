@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""伴奏分离工具：网页版 + exe 共用后端。
+
+流程：粘贴链接/上传文件 -> 抽音频 -> audio-separator 分离人声/伴奏
+     -> 按原唱音量比例混音 -> 下载 mp3。
+设备：自动检测 NVIDIA GPU（torch.cuda + onnxruntime CUDA provider），
+     有 GPU 用 GPU，没有用 CPU；也可在页面上手动选。
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import webbrowser
+from pathlib import Path
+
+# ---------- 路径（兼容 PyInstaller 打包后的 exe） ----------
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+else:
+    RESOURCE_DIR = Path(__file__).resolve().parent
+    # 瘦身版启动器会设 APP_HOME，让 data/models 放在 exe 同目录而不是 app/ 里
+    BASE_DIR = Path(os.environ.get("APP_HOME", RESOURCE_DIR))
+
+DATA_DIR = BASE_DIR / "data"
+JOBS_DIR = DATA_DIR / "jobs"
+MODELS_DIR = BASE_DIR / "models"
+STATIC_DIR = RESOURCE_DIR / "static"
+PORT = int(os.environ.get("PORT", "8790"))
+HOST = os.environ.get("HOST", "127.0.0.1")
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+
+MODELS = {
+    "mdx": "UVR-MDX-NET-Voc_FT.onnx",          # 快，儿歌/流行够用
+    "roformer": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",  # 质量更好，更慢
+}
+
+
+def ffmpeg_bin() -> str:
+    """优先用打包/脚本下载的便携 ffmpeg，其次系统 PATH。"""
+    candidates = [
+        BASE_DIR / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe",
+        BASE_DIR / "tools" / "ffmpeg" / "bin" / "ffmpeg",
+        RESOURCE_DIR / "ffmpeg.exe",
+        RESOURCE_DIR / "ffmpeg",
+    ]
+    for c in candidates:
+        if c.exists():
+            return str(c)
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+# ---------- 设备检测 ----------
+_device_cache = None
+
+
+def device_info() -> dict:
+    global _device_cache
+    if _device_cache is not None:
+        return _device_cache
+    info = {
+        "cpu_cores": os.cpu_count(),
+        "ffmpeg": bool(shutil.which(ffmpeg_bin()) or Path(ffmpeg_bin()).exists()),
+        "gpu_name": None,
+        "torch_cuda": False,
+        "onnx_cuda": False,
+        "chosen": "cpu",
+    }
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            info["gpu_name"] = out.stdout.strip().splitlines()[0].strip()
+    except Exception:
+        pass
+    try:
+        import torch
+        info["torch_cuda"] = bool(torch.cuda.is_available())
+        if info["torch_cuda"] and not info["gpu_name"]:
+            info["gpu_name"] = torch.cuda.get_device_name(0)
+    except Exception:
+        pass
+    try:
+        import onnxruntime as ort
+        info["onnx_cuda"] = "CUDAExecutionProvider" in ort.get_available_providers()
+    except Exception:
+        pass
+    if info["gpu_name"] and (info["torch_cuda"] or info["onnx_cuda"]):
+        info["chosen"] = "gpu"
+    _device_cache = info
+    return info
+
+
+# ---------- 任务状态 ----------
+def job_dir(job_id: str) -> Path:
+    return JOBS_DIR / job_id
+
+
+def write_status(jdir: Path, **kw):
+    status_file = jdir / "status.json"
+    cur = {}
+    if status_file.exists():
+        try:
+            cur = json.loads(status_file.read_text(encoding="utf-8"))
+        except Exception:
+            cur = {}
+    cur.update(kw)
+    cur["updated_at"] = time.time()
+    status_file.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+
+
+def read_status(jdir: Path) -> dict:
+    f = jdir / "status.json"
+    if f.exists():
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"state": "unknown"}
+
+
+# ---------- 下载 / 抽音频 / 分离 / 混音 ----------
+URL_RE = re.compile(r"https?://[^\s，。；、\"'<>]+")
+MEDIA_EXT = (".mp4", ".mp3", ".m4a", ".wav", ".flac", ".mov", ".webm", ".aac", ".ogg")
+
+
+def fetch_source(jdir: Path, source: dict) -> Path:
+    """返回本地媒体文件路径。source: {type: upload|url, ...}"""
+    if source["type"] == "upload":
+        return jdir / source["filename"]
+    text = source.get("url", "")
+    m = URL_RE.search(text)
+    if not m:
+        raise RuntimeError("没在输入里找到链接")
+    url = m.group(0)
+    write_status(jdir, stage="downloading", message=f"正在下载：{url[:80]}")
+    # 直链媒体文件直接下
+    if url.lower().split("?")[0].endswith(MEDIA_EXT):
+        import requests
+        ext = Path(url.lower().split("?")[0]).suffix or ".mp4"
+        dest = jdir / f"source{ext}"
+        with requests.get(url, stream=True, timeout=60,
+                          headers={"User-Agent": "Mozilla/5.0"}) as r:
+            r.raise_for_status()
+            with open(dest, "wb") as f:
+                for chunk in r.iter_content(1024 * 256):
+                    f.write(chunk)
+        return dest
+    # 自研提取器优先：抖音多级降级（ttwid+分享页SSR/详情接口）、通用网页元数据
+    try:
+        import extractor
+        info = extractor.extract(url)
+        media_url = info.get("video_url") or info.get("music_url")
+        if media_url:
+            write_status(jdir, stage="downloading",
+                         message=f"已提取直链（{info.get('via','')}）：{info.get('title','')[:40]}，下载中")
+            import requests
+            dest = jdir / "source.mp4"
+            with requests.get(media_url, stream=True, timeout=120,
+                              headers={"User-Agent": extractor.MOBILE_UA,
+                                       "Referer": "https://www.douyin.com/"}) as r:
+                r.raise_for_status()
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(1024 * 256):
+                        f.write(chunk)
+            if dest.stat().st_size > 10000:
+                return dest
+    except Exception as e:
+        write_status(jdir, stage="downloading",
+                     message=f"直连提取没成功（{e}），改用 yt-dlp 兜底")
+    # 平台链接（B站/YouTube等）走 yt-dlp
+    dest_tpl = str(jdir / "source.%(ext)s")
+    cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
+           "-f", "bestaudio/best", "-o", dest_tpl, url]
+    if getattr(sys, "frozen", False):
+        # exe 里没有 yt_dlp 模块入口时用内置库调用
+        try:
+            import yt_dlp
+            with yt_dlp.YoutubeDL({"format": "bestaudio/best", "outtmpl": dest_tpl,
+                                   "noplaylist": True, "quiet": True}) as ydl:
+                ydl.download([url])
+        except Exception as e:
+            raise RuntimeError(download_fail_hint(str(e)))
+    else:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if r.returncode != 0:
+            raise RuntimeError(download_fail_hint((r.stderr or r.stdout)[-500:]))
+    files = [p for p in jdir.glob("source.*") if p.suffix != ".json"]
+    if not files:
+        raise RuntimeError(download_fail_hint("yt-dlp 没有产出文件"))
+    return files[0]
+
+
+def download_fail_hint(detail: str) -> str:
+    return ("链接下载失败（抖音等平台经常拦截，需要 cookies）。"
+            "可以先用解析工具下载视频/音频文件，再上传到这里分离："
+            "https://wind-video.ccwu.cc/ 或 https://www.vidoglo.com/guide/douyin-video-download"
+            f"\n详情：{detail}")
+
+
+def extract_audio(jdir: Path, media: Path) -> Path:
+    write_status(jdir, stage="extracting", message="正在抽取音频")
+    dest = jdir / "input.wav"
+    r = subprocess.run(
+        [ffmpeg_bin(), "-y", "-v", "error", "-i", str(media),
+         "-vn", "-ac", "2", "-ar", "44100", str(dest)],
+        capture_output=True, text=True, timeout=600,
+    )
+    if r.returncode != 0 or not dest.exists():
+        raise RuntimeError(f"抽音频失败（ffmpeg）：{r.stderr[-500:]}")
+    return dest
+
+
+def separate(jdir: Path, wav: Path, model_key: str) -> tuple[Path, Path]:
+    write_status(jdir, stage="separating",
+                 message="正在分离人声和伴奏（首次运行要下载模型，稍等）")
+    from audio_separator.separator import Separator
+    stems_dir = jdir / "stems"
+    stems_dir.mkdir(exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    sep = Separator(model_file_dir=str(MODELS_DIR), output_dir=str(stems_dir),
+                    output_format="WAV")
+    sep.load_model(model_filename=MODELS.get(model_key, MODELS["mdx"]))
+    outputs = sep.separate(str(wav))
+    inst = voc = None
+    for name in outputs:
+        p = stems_dir / Path(name).name
+        if "Instrumental" in p.name:
+            inst = p
+        elif "Vocals" in p.name:
+            voc = p
+    if not inst or not voc:
+        raise RuntimeError(f"分离产出不完整：{outputs}")
+    return inst, voc
+
+
+def mix(jdir: Path, inst: Path, voc: Path, vocal_percent: float) -> Path:
+    """伴奏 + 按比例压低的原唱 -> mp3。vocal_percent: 0=纯伴奏, 100=原唱原音量。"""
+    ratio = max(0.0, min(100.0, vocal_percent)) / 100.0
+    dest = jdir / "mix.mp3"
+    r = subprocess.run(
+        [ffmpeg_bin(), "-y", "-v", "error", "-i", str(inst), "-i", str(voc),
+         "-filter_complex",
+         f"[1:a]volume={ratio}[v];[0:a][v]amix=inputs=2:normalize=0,alimiter=limit=0.95[out]",
+         "-map", "[out]", "-codec:a", "libmp3lame", "-b:a", "192k", str(dest)],
+        capture_output=True, text=True, timeout=300,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"混音失败：{r.stderr[-500:]}")
+    return dest
+
+
+def to_mp3(src: Path, dest: Path):
+    subprocess.run([ffmpeg_bin(), "-y", "-v", "error", "-i", str(src),
+                    "-codec:a", "libmp3lame", "-b:a", "192k", str(dest)],
+                   check=True, timeout=300)
+
+
+def run_worker(jdir: Path):
+    """子进程入口：真正干活。设备选择通过环境变量 CUDA_VISIBLE_DEVICES 控制。"""
+    try:
+        job = json.loads((jdir / "job.json").read_text(encoding="utf-8"))
+        write_status(jdir, state="running", stage="starting", message="开始处理",
+                     device=job.get("device_resolved"))
+        media = fetch_source(jdir, job["source"])
+        wav = extract_audio(jdir, media)
+        inst, voc = separate(jdir, wav, job.get("model", "mdx"))
+        write_status(jdir, stage="mixing", message="正在混音")
+        mix(jdir, inst, voc, job.get("vocal_percent", 25))
+        to_mp3(inst, jdir / "instrumental.mp3")
+        to_mp3(voc, jdir / "vocals.mp3")
+        write_status(jdir, state="done", stage="done", message="完成",
+                     vocal_percent=job.get("vocal_percent", 25))
+    except Exception as e:
+        write_status(jdir, state="error", stage="error", message=str(e))
+
+
+def spawn_worker(jdir: Path, device: str):
+    env = dict(os.environ)
+    if device == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = "-1"   # 强制 CPU
+    else:
+        env.pop("CUDA_VISIBLE_DEVICES", None)
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--worker", str(jdir)]
+    else:
+        cmd = [sys.executable, str(Path(__file__).resolve()), "--worker", str(jdir)]
+    log = open(jdir / "worker.log", "ab")
+    subprocess.Popen(cmd, env=env, stdout=log, stderr=log)
+
+
+# ---------- Web 服务 ----------
+def create_app():
+    from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
+    from fastapi.responses import FileResponse, JSONResponse
+    from fastapi.staticfiles import StaticFiles
+
+    app = FastAPI(title="伴奏分离工具")
+
+    def check_password(pw: str | None):
+        if APP_PASSWORD and pw != APP_PASSWORD:
+            raise HTTPException(401, "需要访问密码")
+
+    @app.get("/api/device")
+    def api_device(x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        return device_info()
+
+    @app.post("/api/jobs")
+    async def api_create_job(
+        url: str = Form(""),
+        vocal_percent: float = Form(25),
+        device: str = Form("auto"),
+        model: str = Form("mdx"),
+        file: UploadFile | None = File(None),
+        x_app_password: str | None = Header(None),
+    ):
+        check_password(x_app_password)
+        if not url.strip() and (file is None or not file.filename):
+            raise HTTPException(400, "请粘贴链接或上传文件")
+        info = device_info()
+        resolved = info["chosen"] if device == "auto" else device
+        if resolved == "gpu" and info["chosen"] != "gpu":
+            resolved = "cpu"  # 没 GPU 环境时自动回落
+        job_id = uuid.uuid4().hex[:12]
+        jdir = job_dir(job_id)
+        jdir.mkdir(parents=True, exist_ok=True)
+        if file is not None and file.filename:
+            safe = re.sub(r"[^\w.\-]", "_", Path(file.filename).name)
+            dest = jdir / f"upload_{safe}"
+            with open(dest, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+            source = {"type": "upload", "filename": dest.name}
+        else:
+            source = {"type": "url", "url": url.strip()}
+        job = {"source": source, "vocal_percent": vocal_percent,
+               "device": device, "device_resolved": resolved, "model": model}
+        (jdir / "job.json").write_text(json.dumps(job, ensure_ascii=False),
+                                       encoding="utf-8")
+        write_status(jdir, state="queued", stage="queued", message="排队中",
+                     device=resolved)
+        spawn_worker(jdir, resolved)
+        return {"job_id": job_id, "device": resolved}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_job(job_id: str, x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        jdir = job_dir(job_id)
+        if not jdir.exists():
+            raise HTTPException(404, "任务不存在")
+        st = read_status(jdir)
+        st["job_id"] = job_id
+        return st
+
+    @app.post("/api/jobs/{job_id}/remix")
+    def api_remix(job_id: str, vocal_percent: float = Form(...),
+                  x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        jdir = job_dir(job_id)
+        stems = list((jdir / "stems").glob("*.wav")) if (jdir / "stems").exists() else []
+        inst = next((p for p in stems if "Instrumental" in p.name), None)
+        voc = next((p for p in stems if "Vocals" in p.name), None)
+        if not inst or not voc:
+            raise HTTPException(400, "还没分离完，不能重新混音")
+        mix(jdir, inst, voc, vocal_percent)
+        write_status(jdir, vocal_percent=vocal_percent)
+        return {"ok": True, "vocal_percent": vocal_percent}
+
+    @app.get("/api/jobs/{job_id}/download/{kind}")
+    def api_download(job_id: str, kind: str,
+                     x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        names = {"mix": "mix.mp3", "instrumental": "instrumental.mp3",
+                 "vocals": "vocals.mp3"}
+        if kind not in names:
+            raise HTTPException(404, "文件不存在")
+        path = job_dir(job_id) / names[kind]
+        if not path.exists():
+            raise HTTPException(404, "文件还没生成")
+        return FileResponse(path, media_type="audio/mpeg",
+                            filename=f"{kind}-{job_id}.mp3")
+
+    if STATIC_DIR.exists():
+        app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
+    return app
+
+
+def ensure_small_deps():
+    """直接 python app.py 运行时，小依赖缺了自动装（大件 torch/audio-separator
+    仍建议走 start.bat/start.sh，它会按 GPU/CPU 选版本）。"""
+    import importlib.util
+    missing = [m for m in ["fastapi", "uvicorn", "multipart", "requests"]
+               if importlib.util.find_spec(m) is None]
+    if missing:
+        req = RESOURCE_DIR / "requirements.txt"
+        print(f"缺依赖 {missing}，自动安装中…")
+        r = subprocess.run([sys.executable, "-m", "pip", "install",
+                            "-r", str(req)])
+        if r.returncode != 0:
+            print("自动安装失败，请手动运行：pip install -r requirements.txt")
+            print("或直接双击 start.bat（Windows）/ ./start.sh（Linux）启动")
+            sys.exit(1)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+    if importlib.util.find_spec("audio_separator") is None:
+        print("提醒：还没装分离组件 audio-separator，页面能打开但分离会报错。")
+        print("请用 start.bat（Windows）或 ./start.sh（Linux）启动，它会自动装。")
+
+
+def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--worker":
+        run_worker(Path(sys.argv[2]))
+        return
+    ensure_small_deps()
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    info = device_info()
+    print(f"设备检测：GPU={info['gpu_name'] or '无'} 选用={info['chosen'].upper()} "
+          f"CPU核心={info['cpu_cores']} ffmpeg={'有' if info['ffmpeg'] else '缺失!'}")
+    print(f"打开浏览器访问 http://127.0.0.1:{PORT}")
+    if os.environ.get("OPEN_BROWSER", "1") == "1":
+        threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{PORT}")).start()
+    import uvicorn
+    uvicorn.run(create_app(), host=HOST, port=PORT)
+
+
+if __name__ == "__main__":
+    main()
