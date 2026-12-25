@@ -1,0 +1,98 @@
+# 伴奏分离工具（网页版 + exe）
+
+粘贴抖音等视频链接或上传文件，自动分离人声/伴奏，原唱音量用滑杆调
+（0% 纯伴奏 ~ 100% 原唱），下载 mp3。自动检测 NVIDIA GPU：
+有 GPU 用 GPU 执行，没有用 CPU，也可在页面上手动选。
+
+## 网页版
+
+Linux：
+
+```bash
+chmod +x start.sh
+./start.sh
+# 浏览器打开 http://127.0.0.1:8790
+```
+
+Windows：双击 `start.bat`（需先装 Python 3.10+ 并勾 Add to PATH；
+ffmpeg 没有会自动下载便携版）。
+
+启动脚本会自动检测 GPU 并安装对应版本（GPU 版 / CPU 版），
+首次运行装依赖要几分钟，之后直接启动。
+分离模型（约 64MB）首次分离时自动下载到 `models/`。
+
+环境变量：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `HOST` | start 脚本里 `0.0.0.0` | `127.0.0.1` 只本机；`0.0.0.0` 局域网/公网可访问 |
+| `PORT` | `8790` | 端口 |
+| `APP_PASSWORD` | 空 | 设了之后打开页面要输密码，公网部署务必设 |
+
+## exe 版（Windows）
+
+两种打包方式，二选一：
+
+### 瘦身版（推荐）：exe 只有几 MB，首次运行下载组件
+
+```bat
+build_slim_exe.bat
+```
+
+产物 `dist\伴奏分离工具.exe`。双击运行后自动：
+检测 GPU → 下载便携 Python → pip 安装 torch/audio-separator
+（GPU 机器装 GPU 版，CPU 机器装 CPU 版）→ 下载 ffmpeg → 打开网页。
+之后每次运行直接启动，不再下载。组件装在 exe 同目录的
+`runtime/`、`tools/`、`models/` 里，删掉这几个文件夹即卸载干净。
+强制重装组件：`伴奏分离工具.exe --reinstall`。
+
+代价：首次运行需要联网，下载几百 MB（CPU 版）到几 GB（GPU 版），
+装完占用磁盘约 2-4GB。
+
+### 全量版：所有组件打进 exe，离线可用
+
+```bat
+build_exe.bat        :: 自动检测 GPU
+build_exe.bat cpu    :: 强制 CPU 版
+build_exe.bat gpu    :: 强制 GPU 版
+```
+
+产物同样在 `dist\`，体积 1-2GB，但拷到没网的机器也能直接用
+（模型仍是首次分离时下载，除非提前把 `models/` 放到 exe 同目录）。
+
+也可以把本项目推到 GitHub，用 Actions 的
+`Build Windows exe (slim)` 工作流云端编译瘦身版 exe 下载。
+
+## 使用说明
+
+1. 粘贴链接（抖音分享文案整段粘贴也行）或上传视频/音频文件；
+2. 拖动滑杆设原唱音量，选执行设备（默认自动）和模型；
+3. 开始分离，完成后可试听、下载混音版/纯伴奏/人声 mp3；
+4. 想改原唱比例不用重新分离，拖下面滑杆点「按新比例混音」即可。
+
+## 网站视频提取是怎么实现的（extractor.py）
+
+不依赖第三方解析站，自己直连平台。多级降级，任一成功即用：
+
+1. **短链解析**：`v.douyin.com/xxxx` 跟随重定向，从最终地址抠出作品 ID（aweme_id）；
+2. **匿名游客凭证**：向 `ttwid.bytedance.com/ttwid/union/register/` 申请 ttwid，
+   任何访客都能拿，不需要登录账号；
+3. **分享页 SSR 提取**：带 ttwid + 手机 UA 请求
+   `iesdouyin.com/share/video/{id}/`，页面 HTML 里嵌了
+   `window._ROUTER_DATA` JSON，深度搜索找到 `video.play_addr.url_list`
+   就是视频直链（`playwm` 换 `play` 去水印），同时拿到标题/作者/时长/封面；
+4. **详情接口兜底**：带 ttwid 调 `douyin.com/aweme/v1/web/aweme/detail/`，
+   从 `aweme_detail` 里取同样的字段（多清晰度在 `video.bit_rate` 里挑最高码率）；
+5. **yt-dlp 兜底**：覆盖 B站/YouTube 等上千个站点；
+6. **通用网页**：`og:video` / `<video src>` 元数据提取；
+7. 再不行就上传文件，核心分离功能不受影响。
+
+单独测试提取器：`python extractor.py "https://v.douyin.com/xxxx/"`
+
+实测（2026-12-25）：用上面第 3 步直接提取并下载了测试视频
+（720×1556、23.5MB、2分04秒），全程没用第三方解析站。
+注意平台风控会变，SSR 偶尔超时已做重试；若某天全线失效，
+常见升级路线是给详情接口加 a_bogus 签名，或用无头浏览器拦截页面自己的
+`/aweme/v1/` 请求 JSON。
+
+模型：MDX（默认，快）/ RoFormer（质量更好，更慢更吃资源）。
