@@ -219,6 +219,75 @@ def extract_generic(url: str) -> dict | None:
     return None
 
 
+
+def _vidoglo_parse_request(text: str) -> dict:
+    """POST vidoglo /api/parse。优先 curl（某些网络下 requests 会挂），
+    没有 curl 时用 requests。"""
+    import shutil
+    import subprocess
+    payload = json.dumps({"text": text}, ensure_ascii=False)
+    curl = shutil.which("curl")
+    if curl:
+        r = subprocess.run(
+            [curl, "-s", "-m", "60", "-X", "POST",
+             "https://www.vidoglo.com/api/parse",
+             "-H", "Content-Type: application/json",
+             "-H", "Referer: https://www.vidoglo.com/",
+             "-A", DESKTOP_UA, "-d", payload],
+            capture_output=True, text=True, timeout=90)
+        if r.returncode == 0 and r.stdout.strip():
+            return json.loads(r.stdout)
+        raise RuntimeError(f"curl 调用失败：{(r.stderr or r.stdout)[:200]}")
+    session = requests.Session()
+    session.headers.update({"User-Agent": DESKTOP_UA,
+                            "Referer": "https://www.vidoglo.com/"})
+    session.get("https://www.vidoglo.com/", timeout=20)
+    r = session.post("https://www.vidoglo.com/api/parse",
+                     json={"text": text}, timeout=60)
+    return r.json()
+
+# ---------- Vidoglo 兜底（第三方解析服务，本地拿不到时调用） ----------
+def extract_vidoglo(text: str) -> dict:
+    """调用 vidoglo.com 的公开解析接口（免费免注册）。
+    本地匿名提取失败时兜底，如 X 敏感内容。"""
+    last_err = None
+    data = {}
+    for attempt in range(2):
+        try:
+            body = _vidoglo_parse_request(text)
+            data = body.get("data") or {}
+            if body.get("retcode") == 200 and data:
+                break
+            last_err = body.get("message") or body.get("retdesc") or "无数据"
+            data = {}
+        except Exception as e:
+            last_err = str(e)
+            data = {}
+    if not data:
+        raise RuntimeError(f"Vidoglo 解析失败：{last_err}")
+    # 选带音频的最高码率版本
+    variants = [v for v in (data.get("video_variants") or []) if v.get("url")]
+    with_audio = [v for v in variants if v.get("contains_audio")]
+    pool = with_audio or variants
+    video_url = None
+    if pool:
+        video_url = max(pool, key=lambda v: v.get("bit_rate") or 0)["url"]
+    video_url = video_url or data.get("video_url")
+    if not video_url:
+        raise RuntimeError("Vidoglo 没返回视频直链（可能是图文帖）")
+    author = data.get("author") or {}
+    return {
+        "title": data.get("title") or data.get("desc") or "",
+        "author": author.get("nickname") or author.get("uid") or "",
+        "duration": data.get("duration"),
+        "video_url": video_url,
+        "music_url": data.get("audio_url"),
+        "cover_url": data.get("cover_url"),
+        "platform": data.get("platform"),
+        "via": "Vidoglo解析",
+    }
+
+
 def extract(url: str) -> dict:
     """入口：抖音/Instagram 走专用路线，其它站点先试网页元数据。"""
     if is_douyin(url):
