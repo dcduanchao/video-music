@@ -121,3 +121,33 @@ cookies 等同登录凭证，不要发给别人、不要提交到 Git 仓库
 - **Vidoglo 页签**：直接调用 vidoglo.com 解析（65 个平台，
   X 敏感内容等登录墙视频也能下，依赖第三方服务可用性）；
 - **仅本地**：不调用第三方，只用本地提取和 yt-dlp。
+
+## 分离模型手动下载
+
+首次分离会自动下载模型。网络慢/下不动时，手动下载后放进程序目录的
+`models/` 文件夹（和 `start.bat` / `start.sh` 同级，没有就新建），
+再点开始分离就不会重复下载。
+
+### MDX（默认，快，64MB）
+
+- 文件名：`UVR-MDX-NET-Voc_FT.onnx`
+- 地址：https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Voc_FT.onnx
+
+### RoFormer（质量更好，639MB，需两个文件）
+
+- 文件名：`model_bs_roformer_ep_317_sdr_12.9755.ckpt`
+- 地址：https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/model_bs_roformer_ep_317_sdr_12.9755.ckpt
+- 配置文件：`model_bs_roformer_ep_317_sdr_12.9755.yaml`
+- 地址：https://github.com/nomadkaraoke/python-audio-separator/releases/download/model-configs/model_bs_roformer_ep_317_sdr_12.9755.yaml
+
+放置后目录结构：
+
+```
+vocal-separator-app/
+├── start.bat
+├── app.py
+└── models/
+    ├── UVR-MDX-NET-Voc_FT.onnx
+    ├── model_bs_roformer_ep_317_sdr_12.9755.ckpt
+    └── model_bs_roformer_ep_317_sdr_12.9755.yaml
+```
