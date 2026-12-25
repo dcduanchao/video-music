@@ -181,10 +181,20 @@ def fetch_source(jdir: Path, source: dict) -> Path:
                      message=f"直连提取没成功（{e}），改用 yt-dlp 兜底")
     # 平台链接（B站/YouTube等）走 yt-dlp
     dest_tpl = str(jdir / "source.%(ext)s")
+    # 登录态：X敏感内容/IG私密/YouTube年龄限制等需要 cookies。
+    # 把浏览器导出的 cookies.txt 放到程序目录，或设 COOKIES_FILE 环境变量；
+    # 也可设 COOKIES_FROM_BROWSER=chrome 直接读浏览器 cookies。
+    cookies_args = []
+    cookies_file = os.environ.get("COOKIES_FILE") or str(APP_HOME / "cookies.txt")
+    if Path(cookies_file).exists():
+        cookies_args = ["--cookies", cookies_file]
+    elif os.environ.get("COOKIES_FROM_BROWSER"):
+        cookies_args = ["--cookies-from-browser",
+                        os.environ["COOKIES_FROM_BROWSER"]]
     # 要原视频（不只是音频）：最佳视频+最佳音频合并成 mp4
     cmd = [sys.executable, "-m", "yt_dlp", "--no-playlist",
            "-f", "bv*+ba/b", "--merge-output-format", "mp4",
-           "-o", dest_tpl, url]
+           *cookies_args, "-o", dest_tpl, url]
     if getattr(sys, "frozen", False):
         # exe 里没有 yt_dlp 模块入口时用内置库调用
         try:
@@ -207,10 +217,14 @@ def fetch_source(jdir: Path, source: dict) -> Path:
 
 
 def download_fail_hint(detail: str) -> str:
-    return ("链接下载失败（抖音等平台经常拦截，需要 cookies）。"
-            "可以先用解析工具下载视频/音频文件，再上传到这里分离："
-            "https://wind-video.ccwu.cc/ 或 https://www.vidoglo.com/guide/douyin-video-download"
-            f"\n详情：{detail}")
+    hint = ("链接下载失败。可以先用解析工具下载视频/音频文件，再上传到这里分离："
+            "https://wind-video.ccwu.cc/ 或 https://www.vidoglo.com/guide/douyin-video-download")
+    if "unavailable" in detail or "login" in detail.lower() or "cookies" in detail.lower():
+        hint = ("这个视频匿名下不了（X敏感内容/私密账号/年龄限制等需要登录态）。"
+                "在浏览器登录对应站点，用 cookies 导出扩展导出 cookies.txt，"
+                "放到程序目录（和 start.bat 同级）后重试；"
+                "或先手动下载视频文件，再上传到这里分离。")
+    return f"{hint}\n详情：{detail}"
 
 
 def extract_audio(jdir: Path, media: Path) -> Path:
