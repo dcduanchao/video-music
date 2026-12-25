@@ -40,6 +40,11 @@
   .hint{font-size:13px;color:var(--muted);line-height:1.7}
   .hint a{color:var(--accent)}
   .disabled-card{opacity:.45;pointer-events:none}
+  .tabs{display:flex;gap:8px;margin-bottom:6px}
+  .tab{flex:1;background:#12151d;color:var(--muted);border:1px solid #2c3345;
+    border-radius:10px;padding:10px 6px;font-size:14px;cursor:pointer;text-align:center}
+  .tab.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .tab small{display:block;font-size:11px;opacity:.8;margin-top:2px}
 </style>
 </head>
 <body>
@@ -54,6 +59,11 @@
 
   <div class="card">
     <div class="step">第一步 · 输入地址</div>
+    <div class="tabs">
+      <div class="tab active" data-mode="auto">自动<small>本地优先，失败调 Vidoglo</small></div>
+      <div class="tab" data-mode="vidoglo">Vidoglo 页签<small>直接用 Vidoglo 解析</small></div>
+      <div class="tab" data-mode="local">仅本地<small>不调用第三方</small></div>
+    </div>
     <label>视频链接（抖音分享文案整段粘贴也行）</label>
     <textarea id="url" placeholder="例如：https://v.douyin.com/xxxx/ 或整段分享文案"></textarea>
     <label>或上传视频/音频文件</label>
@@ -115,7 +125,14 @@
 <script>
 const $ = id => document.getElementById(id);
 let password = localStorage.getItem("app_password") || "";
-let jobId = null, timer = null, sepTimer = null;
+let jobId = null, timer = null, sepTimer = null, extractorMode = "auto";
+document.querySelectorAll(".tab").forEach(tab => {
+  tab.onclick = () => {
+    document.querySelectorAll(".tab").forEach(x => x.classList.remove("active"));
+    tab.classList.add("active");
+    extractorMode = tab.dataset.mode;
+  };
+});
 
 async function api(path, opts = {}) {
   opts.headers = Object.assign({}, opts.headers, {"X-App-Password": password});
@@ -148,6 +165,7 @@ const fmtSize = b => b ? (b/1048576).toFixed(1) + " MB" : "";
 $("parseBtn").onclick = async () => {
   const fd = new FormData();
   fd.append("url", $("url").value);
+  fd.append("extractor_mode", extractorMode);
   if ($("file").files[0]) fd.append("file", $("file").files[0]);
   $("parseBtn").disabled = true;
   $("parsed").style.display = "none";
