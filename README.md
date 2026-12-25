@@ -99,3 +99,15 @@ build_exe.bat gpu    :: 强制 GPU 版
 `/aweme/v1/` 请求 JSON。
 
 模型：MDX（默认，快）/ RoFormer（质量更好，更慢更吃资源）。
+
+## 需要登录的视频（X敏感内容 / IG私密 / YouTube年龄限制）
+
+匿名提取下不了时，给 yt-dlp 提供登录态，二选一：
+
+1. 浏览器登录对应站点，用 cookies 导出扩展（如 Get cookies.txt LOCALLY）
+   导出 `cookies.txt`，放到程序目录（和 `start.bat` 同级）；
+2. 或启动前设环境变量 `COOKIES_FROM_BROWSER=chrome`，
+   直接读本机 Chrome 的 cookies（Chrome 需先关闭，否则文件被锁）。
+
+cookies 等同登录凭证，不要发给别人、不要提交到 Git 仓库
+（`.gitignore` 已忽略 `cookies.txt`）。
