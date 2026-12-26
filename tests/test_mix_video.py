@@ -47,6 +47,21 @@ class MixVideoValidationTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg and ffprobe")
 class MixVideoMediaTests(unittest.TestCase):
+    def test_transcode_and_trim_long_audio(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.mkv"
+            audio = Path(tmp) / "track.wav"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=96x64:r=20:d=1",
+                "-c:v", "ffv1", str(source), "-f", "lavfi", "-i", "anullsrc=d=3", str(audio)
+            ], check=True)
+            output = app.mix_video(source, audio, audio, 50)
+            self.assertEqual(app.probe_media(output)["video_codec"], "h264")
+            duration = subprocess.check_output([
+                "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(output)
+            ])
+            self.assertAlmostEqual(float(duration), 1, delta=0.05)
+
     def test_full_picture_and_vocal_gain(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

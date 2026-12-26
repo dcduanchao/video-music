@@ -2,7 +2,7 @@
 """伴奏分离工具：网页版 + exe 共用后端。
 
 流程：粘贴链接/上传文件 -> 抽音频 -> audio-separator 分离人声/伴奏
-     -> 按原唱音量比例混音 -> 下载 mp3。
+     -> 按原唱音量比例混音 -> 下载 MP3 或完整混音视频 MP4。
 设备：自动检测 NVIDIA GPU（torch.cuda + onnxruntime CUDA provider），
      有 GPU 用 GPU，没有用 CPU；也可在页面上手动选。
 """
