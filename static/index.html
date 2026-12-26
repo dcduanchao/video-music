@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>音视频伴奏分离</title>
+<title>音视频伴奏分离 · 视频截取</title>
 <style>
   :root{--bg:#eaf2fd;--card:#ffffff;--text:#1e2a3a;--muted:#6b7d94;
     --accent:#3b82f6;--accent-dark:#2563eb;--accent-soft:#dbeafe;
@@ -20,10 +20,10 @@
   .step{font-size:13px;color:var(--accent-dark);font-weight:700;
     letter-spacing:.06em;margin-bottom:12px}
   label{display:block;font-size:14px;color:var(--muted);margin:14px 0 6px}
-  textarea,select,input[type=file]{width:100%;background:#f8fbff;color:var(--text);
+  textarea,select,input[type=file],input[type=number]{width:100%;background:#f8fbff;color:var(--text);
     border:1px solid var(--border);border-radius:10px;padding:11px 12px;
     font-size:15px;outline:none;transition:border-color .15s,box-shadow .15s}
-  textarea:focus,select:focus{border-color:var(--accent);
+  textarea:focus,select:focus,input[type=number]:focus{border-color:var(--accent);
     box-shadow:0 0 0 3px rgba(59,130,246,.15);background:#fff}
   textarea{resize:vertical;min-height:64px}
   .row{display:flex;gap:12px}.row>div{flex:1}
@@ -69,12 +69,25 @@
   .sources button[aria-pressed=false]{background:#f0f6fe;color:#456283;box-shadow:none}
   #audioName{overflow-wrap:anywhere;margin-top:10px}
   #sepStatus:empty{display:none}
+  #clipBox{min-width:0;margin:18px 0 0;padding:16px 0 0;border:0;border-top:1px solid var(--border)}
+  .clipHead,.clipActions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .clipHead{justify-content:space-between;margin-bottom:6px}
+  .clipHead .step,.clipHead .badge,.clipActions button{margin:0}
+  #clipBox .row>div{min-width:0}
+  #clipBox .mark{color:var(--accent-dark);font-size:13px;background:none;box-shadow:none;
+    text-align:left;width:auto;padding:6px 0;margin:0}
+  .clipActions{margin-top:10px}
+  .clipActions #clipBtn{flex:1;min-width:150px;font-size:15px;padding:10px 12px}
+  #clipStatus,#mixVideoStatus{font-size:14px;overflow-wrap:anywhere}
+  #clipStatus:not(:empty),#mixVideoStatus:not(:empty){margin-top:10px}
+  #clipDownload,#mixVideoDownload{color:var(--accent-dark);font-size:14px}
+  #mixVideoBox .hint{margin-top:6px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <h1>音视频伴奏分离</h1>
-  <div class="sub">上传音频或提取视频中的声音，分离人声与伴奏，自由调整原唱音量。</div>
+  <div class="sub">分离伴奏、降低原唱，导出混音音频或视频，也可以按时间截取视频片段。</div>
 
   <div class="card">
     <span class="badge" id="deviceBadge">设备检测中…</span>
@@ -116,6 +129,31 @@
       <div class="dl">
         <a id="dlOriginal" download>⬇ 下载原视频</a>
       </div>
+      <fieldset id="clipBox" aria-label="视频截取" hidden>
+        <div class="clipHead">
+          <div class="step">视频截取</div>
+          <span class="badge" id="clipLength"></span>
+        </div>
+        <div class="hint" id="clipHint">例如填 30 和 40，可截取第 30 秒到第 40 秒，保留原声。</div>
+        <div class="row">
+          <div>
+            <label for="clipStart">开始时间（秒）</label>
+            <input id="clipStart" type="number" min="0" step="0.001" inputmode="decimal" required>
+            <button class="mark" id="markStart" aria-label="用当前播放位置作为开始时间">设为当前播放位置</button>
+          </div>
+          <div>
+            <label for="clipEnd">结束时间（秒）</label>
+            <input id="clipEnd" type="number" min="0" step="0.001" inputmode="decimal" required>
+            <button class="mark" id="markEnd" aria-label="用当前播放位置作为结束时间">设为当前播放位置</button>
+          </div>
+        </div>
+        <div class="clipActions">
+          <button class="ghost" id="clipPreview">预览片段</button>
+          <button id="clipBtn">截取并下载 MP4</button>
+        </div>
+        <div id="clipStatus" role="status"></div>
+        <a id="clipDownload" download hidden>再次下载片段</a>
+      </fieldset>
     </div>
   </div>
 
@@ -149,6 +187,12 @@
       <input type="range" id="remixVocal" min="0" max="100" value="25">
       <button class="ghost" id="remixBtn">按新比例混音</button>
       <span id="remixStatus" class="hint" role="status"></span>
+      <div id="mixVideoBox" hidden>
+        <button id="mixVideoBtn">导出混音视频 · 原唱 <span id="mixVideoPct">25%</span> · MP4</button>
+        <div class="hint">按当前滑杆比例替换完整视频的音轨，无需先更新 MP3。原视频保持不变。</div>
+        <div id="mixVideoStatus" role="status"></div>
+        <a id="mixVideoDownload" download hidden>再次下载混音视频</a>
+      </div>
       <div class="dl">
         <a id="dlMix" download>下载混音版 mp3</a>
         <a id="dlInst" class="alt" download>下载纯伴奏 mp3</a>
@@ -207,9 +251,12 @@ async function loadDevice() {
 }
 loadDevice();
 
-$("vocal").oninput = e => $("vocalVal").textContent = e.target.value + "%";
-$("remixVocal").oninput = e => $("remixVal").textContent = e.target.value + "%";
-const fmtDur = s => s ? `${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,"0")}` : "";
+$("vocal").oninput = $("remixVocal").oninput = e => {
+  setVocalPercent(e.target.value);
+  $("remixStatus").textContent = "";
+  clearExport("mixVideo");
+};
+const fmtDur = s => s ? `${Math.floor(Math.round(s)/60)}:${String(Math.round(s)%60).padStart(2,"0")}` : "";
 const fmtSize = b => b ? (b/1048576).toFixed(1) + " MB" : "";
 
 const audioExtensions = [".mp3",".wav",".flac",".m4a",".aac",".ogg",".opus",".wma",".aiff",".aif",".alac",".ape",".amr",".mka"];
@@ -219,7 +266,8 @@ let audioMode = false, previewUrl = null;
 setMode(false);
 
 function setBusy(busy) {
-  for (const id of ["file","url","videoMode","audioMode","parseBtn","vocal","device","model","remixBtn","remixVocal"]) {
+  $("clipBox").disabled = busy;
+  for (const id of ["file","url","videoMode","audioMode","parseBtn","vocal","device","model","remixBtn","remixVocal","mixVideoBtn"]) {
     $(id).disabled = busy;
   }
   $("sepBtn").disabled = busy || $("sepCard").classList.contains("disabled-card");
@@ -240,6 +288,9 @@ function setMode(audio) {
 
 function clearJob() {
   clearTimeout(timer);
+  resetClip();
+  clearExport("mixVideo");
+  $("mixVideoBox").hidden = true;
   sessionStorage.removeItem("jobId");
   sessionStorage.removeItem("audioJobId");
   jobId = null;
@@ -316,7 +367,7 @@ $("parseBtn").onclick = async () => {
 
 function showSource(st) {
     $("status").className = "done";
-    $("status").textContent = "原视频已下载好，可以下载原视频，或继续第二步分离。";
+    $("status").textContent = "视频已就绪，可以截取片段、下载原视频或继续分离伴奏。";
     $("metaTitle").textContent = st.title || st.source_file || "原视频";
     const bits = [];
     if (st.author) bits.push("作者：" + st.author);
@@ -328,10 +379,144 @@ function showSource(st) {
     if (st.cover_url) { $("cover").src = st.cover_url; $("cover").style.display = "block"; }
     const orig = `/api/jobs/${jobId}/download/original`;
     $("dlOriginal").href = orig;
-    if (st.width) { $("preview").src = orig; $("preview").style.display = "block"; }
+    if (st.width) {
+      $("preview").src = orig;
+      $("preview").style.display = "block";
+      initClip(st.duration);
+    }
     $("parsed").style.display = "block";
     $("sepCard").classList.remove("disabled-card");
     $("sepStatus").textContent = "";
+}
+
+// 片段预览使用原视频，导出时才请求 FFmpeg 编码。
+const video = $("preview");
+let clipDuration = 0, previewEnd = null;
+const seconds = value => Number(value.toFixed(3));
+
+function clearExport(kind) {
+  const link = $(kind + "Download");
+  if (link.href) URL.revokeObjectURL(link.href);
+  link.hidden = true;
+  link.removeAttribute("href");
+  $(kind + "Status").textContent = "";
+}
+
+function resetClip() {
+  previewEnd = null;
+  clearExport("clip");
+  $("clipBox").hidden = true;
+}
+
+function initClip(duration) {
+  resetClip();
+  clipDuration = seconds(Number(duration) || 0);
+  $("clipBox").hidden = false;
+  $("clipStart").value = 0;
+  $("clipEnd").value = Math.min(10, clipDuration || 10);
+  $("markStart").disabled = $("markEnd").disabled = true;
+  updateClip();
+}
+
+function updateClip() {
+  if (previewEnd !== null) video.pause();
+  previewEnd = null;
+  clearExport("clip");
+  const start = $("clipStart").valueAsNumber, end = $("clipEnd").valueAsNumber;
+  let error = "";
+  if (!Number.isFinite(start) || !Number.isFinite(end)) error = "请填写开始和结束时间。";
+  else if (start < 0 || end <= start) error = "开始时间不能小于 0，结束时间必须晚于开始时间。";
+  else if (clipDuration && end > clipDuration) error = `结束时间不能超过视频时长 ${clipDuration} 秒。`;
+  else if (!$("clipStart").validity.valid || !$("clipEnd").validity.valid) error = "时间最多保留三位小数。";
+  $("clipLength").textContent = error ? "请调整时间" : `片段时长 ${seconds(end - start)} 秒`;
+  $("clipStatus").className = "err";
+  $("clipStatus").textContent = error;
+  $("clipBtn").disabled = !!error;
+  $("clipPreview").disabled = !!error || !video.readyState;
+}
+
+$("clipStart").oninput = $("clipEnd").oninput = updateClip;
+video.onloadedmetadata = () => {
+  if ($("clipBox").hidden) return;
+  if (!clipDuration && Number.isFinite(video.duration)) {
+    clipDuration = seconds(video.duration);
+    if ($("clipEnd").valueAsNumber > clipDuration) $("clipEnd").value = clipDuration;
+    updateClip();
+  }
+  $("markStart").disabled = $("markEnd").disabled = false;
+  $("clipPreview").disabled = $("clipBtn").disabled;
+};
+for (const side of ["Start","End"]) {
+  $("mark" + side).onclick = () => {
+    $("clip" + side).value = seconds(video.currentTime);
+    updateClip();
+  };
+}
+video.ontimeupdate = () => {
+  if (previewEnd !== null && video.currentTime >= previewEnd) {
+    const end = previewEnd;
+    previewEnd = null;
+    video.pause();
+    video.currentTime = end;
+  }
+};
+video.onpause = () => { previewEnd = null; };
+$("clipPreview").onclick = async () => {
+  video.currentTime = $("clipStart").valueAsNumber;
+  previewEnd = $("clipEnd").valueAsNumber;
+  try {
+    await video.play();
+  } catch {
+    previewEnd = null;
+    $("clipStatus").className = "err";
+    $("clipStatus").textContent = "浏览器无法预览此视频，仍可尝试导出 MP4。";
+  }
+};
+
+$("clipBtn").onclick = () => {
+  const start = $("clipStart").valueAsNumber, end = $("clipEnd").valueAsNumber;
+  const fd = new FormData();
+  fd.append("start", start);
+  fd.append("end", end);
+  exportVideo("clip", "clip", fd, `clip-${jobId}-${start}-${end}s.mp4`,
+    "正在截取视频，请稍候…", `已截取 ${start}–${end} 秒`);
+};
+
+$("mixVideoBtn").onclick = () => {
+  const percent = $("remixVocal").value;
+  const fd = new FormData();
+  fd.append("vocal_percent", percent);
+  exportVideo("mixVideo", "mix-video", fd, `mix-${jobId}-vocal-${percent}pct.mp4`,
+    "正在导出完整混音视频，请稍候…", `已导出混音视频（原唱 ${percent}%）`);
+};
+
+async function exportVideo(kind, endpoint, fd, filename, pending, success) {
+  video.pause();
+  clearExport(kind);
+  setBusy(true);
+  const status = $(kind + "Status");
+  status.className = "";
+  status.textContent = pending;
+  try {
+    const r = await api(`/api/jobs/${jobId}/${endpoint}`, {method:"POST", body:fd});
+    if (!r.ok) {
+      const data = await r.json().catch(() => ({}));
+      throw new Error(typeof data.detail === "string" ? data.detail : "视频导出失败，请重试。");
+    }
+    const blob = await r.blob();
+    const link = $(kind + "Download");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    link.hidden = false;
+    link.click();
+    status.className = "done";
+    status.textContent = `${success}，文件大小 ${fmtSize(blob.size)}。`;
+  } catch (e) {
+    status.className = "err";
+    status.textContent = e.message;
+  } finally {
+    setBusy(false);
+  }
 }
 
 // 第二步：分离
@@ -348,6 +533,8 @@ $("sepBtn").onclick = async () => {
   $("mixAudio").pause();
   $("instAudio").pause();
   $("players").style.display = "none";
+  clearExport("mixVideo");
+  $("mixVideoBox").hidden = true;
   $("remixStatus").textContent = "";
   $("sepStatus").className = ""; $("sepStatus").textContent = upload ? "正在上传音频…" : "提交中…";
   try {
@@ -411,7 +598,7 @@ async function pollJob(separating, restoring = false) {
   const bar = $("progress");
   bar.hidden = !busy || !separating;
   if (st.state === "parsed") {
-    $("sepCard").scrollIntoView({behavior:"smooth", block:"nearest"});
+    $("parsed").scrollIntoView({behavior:"smooth", block:"start"});
     return;
   }
   const status = $(separating ? "sepStatus" : "status");
@@ -430,6 +617,7 @@ async function pollJob(separating, restoring = false) {
     $("dlInst").href = `/api/jobs/${jobId}/download/instrumental`;
     $("dlVoc").href = `/api/jobs/${jobId}/download/vocals`;
     showMixPercent(st.vocal_percent);
+    $("mixVideoBox").hidden = audioMode || !st.width;
     $("players").style.display = "block";
     return;
   }
@@ -453,8 +641,12 @@ if (jobId) {
 
 function showMixPercent(percent) {
   $("mixPct").textContent = percent;
+  setVocalPercent(percent);
+}
+
+function setVocalPercent(percent) {
   $("vocal").value = $("remixVocal").value = percent;
-  $("vocalVal").textContent = $("remixVal").textContent = percent + "%";
+  $("vocalVal").textContent = $("remixVal").textContent = $("mixVideoPct").textContent = percent + "%";
 }
 
 $("remixBtn").onclick = async () => {

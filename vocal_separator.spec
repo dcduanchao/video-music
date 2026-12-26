@@ -18,9 +18,10 @@ for pkg in ["audio_separator", "onnxruntime", "librosa", "yt_dlp",
         print(f"collect_all {pkg} skipped: {e}")
 
 # 便携 ffmpeg 打进 exe（build_exe.bat 会先下载到 tools/ffmpeg）
-ffmpeg_exe = os.path.join("tools", "ffmpeg", "bin", "ffmpeg.exe")
-if os.path.exists(ffmpeg_exe):
-    binaries.append((ffmpeg_exe, "."))
+for tool in ("ffmpeg.exe", "ffprobe.exe"):
+    exe_path = os.path.join("tools", "ffmpeg", "bin", tool)
+    if os.path.exists(exe_path):
+        binaries.append((exe_path, "."))
 
 a = Analysis(
     ["app.py"],

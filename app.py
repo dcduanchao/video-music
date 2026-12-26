@@ -7,6 +7,7 @@
      有 GPU 用 GPU，没有用 CPU；也可在页面上手动选。
 """
 import json
+import math
 import os
 import re
 import shutil
@@ -361,14 +362,20 @@ def separate(jdir: Path, wav: Path, model_key: str) -> tuple[Path, Path]:
     return inst, voc
 
 
+def mix_filter(vocal_percent: float, *, pad: bool = False) -> str:
+    """MP3 和视频共用相同的伴奏、人声增益及限幅设置。"""
+    ratio = max(0.0, min(100.0, vocal_percent)) / 100.0
+    tail = ",apad" if pad else ""
+    return (f"[1:a]volume={ratio}[v];[0:a][v]amix=inputs=2:normalize=0,"
+            f"alimiter=limit=0.95{tail}[out]")
+
+
 def mix(jdir: Path, inst: Path, voc: Path, vocal_percent: float) -> Path:
     """伴奏 + 按比例压低的原唱 -> mp3。vocal_percent: 0=纯伴奏, 100=原唱原音量。"""
-    ratio = max(0.0, min(100.0, vocal_percent)) / 100.0
     dest = jdir / "mix.mp3"
     r = subprocess.run(
         [ffmpeg_bin(), "-y", "-v", "error", "-i", str(inst), "-i", str(voc),
-         "-filter_complex",
-         f"[1:a]volume={ratio}[v];[0:a][v]amix=inputs=2:normalize=0,alimiter=limit=0.95[out]",
+         "-filter_complex", mix_filter(vocal_percent),
          "-map", "[out]", "-codec:a", "libmp3lame", "-b:a", "192k", str(dest)],
         capture_output=True, text=True, timeout=300,
     )
@@ -386,21 +393,106 @@ def to_mp3(src: Path, dest: Path):
 def probe_media(media: Path) -> dict:
     """ffprobe 拿时长/分辨率，失败不阻断。"""
     info = {"source_file": media.name, "source_size": media.stat().st_size}
-    ffprobe = shutil.which("ffprobe") or "ffprobe"
+    ffmpeg = Path(ffmpeg_bin())
+    sibling = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
+    ffprobe = str(sibling) if sibling.is_file() else "ffprobe"
     try:
         r = subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries",
-             "format=duration:stream=codec_type,width,height",
+            [ffprobe, "-v", "error", "-select_streams", "V:0", "-show_entries",
+             "format=duration:stream=codec_type,codec_name,width,height,duration",
              "-of", "json", str(media)],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, encoding="utf-8", errors="replace", timeout=60)
         data = json.loads(r.stdout or "{}")
         info["duration"] = float((data.get("format") or {}).get("duration") or 0)
         for s in data.get("streams") or []:
             if s.get("codec_type") == "video":
                 info["width"], info["height"] = s.get("width"), s.get("height")
+                info["video_codec"] = s.get("codec_name")
+                if s.get("duration") not in (None, "N/A"):
+                    info["duration"] = float(s["duration"]) or info["duration"]
     except Exception:
         pass
     return info
+
+
+def separated_tracks(jdir: Path) -> tuple[Path, Path]:
+    """使用最后一次分离生成的配对音轨，兼容未记录音轨文件名的旧任务。"""
+    status = read_status(jdir)
+    if status.get("state") != "done":
+        raise ValueError("请先完成人声和伴奏分离。")
+    folder = jdir / "stems"
+    names = status.get("stem_files")
+    if names:
+        inst, voc = (folder / Path(name).name for name in names)
+        if inst.is_file() and voc.is_file():
+            return inst, voc
+    else:
+        tracks = sorted(folder.glob("*Instrumental*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for inst in tracks:
+            voc = inst.with_name(inst.name.replace("Instrumental", "Vocals", 1))
+            if voc.is_file():
+                return inst, voc
+    raise ValueError("缺少分离音轨，请重新分离。")
+
+
+def mix_video(media: Path, inst: Path, voc: Path, vocal_percent: float) -> Path:
+    """仅保留原视频画面，将两条无损音轨按指定比例混成一条 AAC 音轨。"""
+    if not 0 <= vocal_percent <= 100:
+        raise ValueError("原唱音量必须在 0% 到 100% 之间。")
+    info = probe_media(media)
+    if not info.get("width"):
+        raise ValueError("源文件没有视频画面，请选择视频任务。")
+    if info.get("video_codec") in {"h264", "hevc", "av1", "vp9", "mpeg4"}:
+        video_args = ["-c:v", "copy"]
+    else:
+        video_args = ["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-c:v", "libx264",
+                      "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
+    dest = media.parent / f"mix-video-{uuid.uuid4().hex}.mp4"
+    try:
+        # apad 和 -shortest 配合，以原视频画面结束时间为准，避免音轨稍短时丢失尾帧。
+        result = subprocess.run(
+            [ffmpeg_bin(), "-nostdin", "-v", "error", "-i", str(inst), "-i", str(voc),
+             "-i", str(media), "-filter_complex", mix_filter(vocal_percent, pad=True),
+             "-map", "2:V:0", "-map", "[out]", *video_args, "-c:a", "aac", "-b:a", "192k",
+             "-shortest", "-movflags", "+faststart", str(dest)],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=1800,
+        )
+        if result.returncode or not dest.is_file() or not dest.stat().st_size:
+            raise RuntimeError("混音视频导出失败：" + result.stderr[-400:])
+        return dest
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+
+
+def clip_video(media: Path, start: float, end: float) -> Path:
+    """精确定位到指定区间，重新编码以免从上一个关键帧开始。"""
+    if not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end:
+        raise ValueError("开始时间不能小于 0，结束时间必须晚于开始时间。")
+    info = probe_media(media)
+    if not info.get("width"):
+        raise ValueError("未检测到视频画面，请检查视频文件和 ffprobe。")
+    duration = info.get("duration")
+    if duration and (start >= duration or end > duration + 0.001):
+        raise ValueError(f"截取范围超出视频时长（{duration:.3f} 秒）。")
+    dest = media.parent / f"clip-{uuid.uuid4().hex}.mp4"
+    try:
+        result = subprocess.run(
+            [ffmpeg_bin(), "-nostdin", "-v", "error", "-ss", f"{start:.6f}",
+             "-i", str(media), "-t", f"{end - start:.6f}",
+             "-map", "0:V:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", str(dest)],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=1800,
+        )
+        if result.returncode:
+            raise RuntimeError("视频截取失败：" + result.stderr[-400:])
+        if not dest.exists() or not probe_media(dest).get("width"):
+            raise ValueError("所选区间没有可导出的画面，请调整起止时间。")
+        return dest
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def find_source_file(jdir: Path) -> Path | None:
@@ -435,7 +527,7 @@ def run_worker(jdir: Path):
                 for k in ["title", "author", "cover_url", "via"]:
                     if saved.get(k):
                         meta[k] = saved[k]
-                if saved.get("duration"):
+                if saved.get("duration") and not meta.get("duration"):
                     meta["duration"] = saved["duration"]
             except Exception:
                 pass
@@ -450,6 +542,7 @@ def run_worker(jdir: Path):
         to_mp3(inst, jdir / "instrumental.mp3")
         to_mp3(voc, jdir / "vocals.mp3")
         write_status(jdir, state="done", stage="done", message="完成",
+                     stem_files=[inst.name, voc.name],
                      vocal_percent=job.get("vocal_percent", 25), **meta)
     except KeyboardInterrupt:
         write_status(jdir, state="error", stage="error", message="任务已中断，请重新尝试")
@@ -488,6 +581,7 @@ def create_app():
     from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
     from fastapi.responses import FileResponse, JSONResponse
     from fastapi.staticfiles import StaticFiles
+    from starlette.background import BackgroundTask
 
     app = FastAPI(title="伴奏分离工具")
 
@@ -564,6 +658,30 @@ def create_app():
         spawn_worker(jdir, "cpu")
         return {"job_id": job_id}
 
+    @app.post("/api/jobs/{job_id}/clip")
+    def api_clip(job_id: str, start: float = Form(...), end: float = Form(...),
+                 x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+            raise HTTPException(404, "任务不存在")
+        jdir = job_dir(job_id)
+        if not read_status(jdir).get("source_file"):
+            raise HTTPException(400, "请先完成视频解析。")
+        media = find_source_file(jdir)
+        if not media:
+            raise HTTPException(404, "原视频不存在，请重新上传或解析。")
+        try:
+            path = clip_video(media, start, end)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(504, "视频截取超时，请缩短截取范围后重试。") from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(500, str(exc)) from exc
+        return FileResponse(path, media_type="video/mp4",
+                            filename=f"clip-{job_id}-{start:g}-{end:g}s.mp4",
+                            background=BackgroundTask(path.unlink, missing_ok=True))
+
     @app.post("/api/jobs/{job_id}/separate")
     def api_separate(job_id: str, vocal_percent: float = Form(25),
                      device: str = Form("auto"), model: str = Form("mdx"),
@@ -595,16 +713,38 @@ def create_app():
         st["job_id"] = job_id
         return st
 
+    @app.post("/api/jobs/{job_id}/mix-video")
+    def api_mix_video(job_id: str, vocal_percent: float = Form(...),
+                      x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+            raise HTTPException(404, "任务不存在")
+        jdir = job_dir(job_id)
+        media = find_source_file(jdir)
+        if not media:
+            raise HTTPException(404, "原视频不存在，请重新上传或解析。")
+        try:
+            inst, voc = separated_tracks(jdir)
+            path = mix_video(media, inst, voc, vocal_percent)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(504, "混音视频导出超时，请重试。") from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(500, str(exc)) from exc
+        return FileResponse(path, media_type="video/mp4",
+                            filename=f"mix-{job_id}-vocal-{vocal_percent:g}pct.mp4",
+                            background=BackgroundTask(path.unlink, missing_ok=True))
+
     @app.post("/api/jobs/{job_id}/remix")
     def api_remix(job_id: str, vocal_percent: float = Form(...),
                   x_app_password: str | None = Header(None)):
         check_password(x_app_password)
         jdir = job_dir(job_id)
-        stems = list((jdir / "stems").glob("*.wav")) if (jdir / "stems").exists() else []
-        inst = next((p for p in stems if "Instrumental" in p.name), None)
-        voc = next((p for p in stems if "Vocals" in p.name), None)
-        if not inst or not voc:
-            raise HTTPException(400, "还没分离完，不能重新混音")
+        try:
+            inst, voc = separated_tracks(jdir)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         mix(jdir, inst, voc, vocal_percent)
         write_status(jdir, vocal_percent=vocal_percent)
         return {"ok": True, "vocal_percent": vocal_percent}
