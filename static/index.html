@@ -69,6 +69,18 @@
   .sources button[aria-pressed=false]{background:#f0f6fe;color:#456283;box-shadow:none}
   #audioName{overflow-wrap:anywhere;margin-top:10px}
   #sepStatus:empty{display:none}
+  #frameBox{margin-top:8px;padding:12px;background:#f4f8fe;border-radius:12px}
+  .frameBar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+  .frameBar label{margin:0;font-size:13px}
+  .frameBar select{padding:7px;width:auto;font-size:14px}
+  .frameBar button.ghost{flex:1;white-space:nowrap;padding:8px 12px}
+  @media (max-width:480px){
+    .frameBar select{flex:1 1 60%}
+    .frameBar button.ghost{flex:1 1 40%}
+  }
+  #frameSlider{margin:12px 0 2px;display:block}
+  #frameInfo{font-variant-numeric:tabular-nums;color:var(--accent-dark);font-size:14px}
+  .frameFooter{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;margin-top:6px}
   #clipBox{min-width:0;margin:18px 0 0;padding:16px 0 0;border:0;border-top:1px solid var(--border)}
   .clipHead,.clipActions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .clipHead{justify-content:space-between;margin-bottom:6px}
@@ -126,6 +138,25 @@
         </div>
       </div>
       <video id="preview" controls playsinline style="display:none"></video>
+      <div id="frameBox" hidden>
+        <div class="frameBar">
+          <label for="playRate">预览速度</label>
+          <select id="playRate" disabled>
+            <option value="0.1">0.1×</option>
+            <option value="0.25">0.25×</option>
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1× 正常</option>
+          </select>
+          <button class="ghost" id="prevFrame" disabled>上一帧</button>
+          <button class="ghost" id="nextFrame" disabled>下一帧</button>
+        </div>
+        <input type="range" id="frameSlider" min="1" max="1" step="1" value="1" aria-label="逐帧定位" disabled>
+        <div class="frameFooter">
+          <span id="frameInfo"></span>
+          <span class="hint">按逗号、句号键逐帧后退、前进</span>
+        </div>
+      </div>
       <div class="dl">
         <a id="dlOriginal" download>⬇ 下载原视频</a>
       </div>
@@ -138,13 +169,13 @@
         <div class="row">
           <div>
             <label for="clipStart">开始时间（秒）</label>
-            <input id="clipStart" type="number" min="0" step="0.001" inputmode="decimal" required>
-            <button class="mark" id="markStart" aria-label="用当前播放位置作为开始时间">设为当前播放位置</button>
+            <input id="clipStart" type="number" min="0" step="0.000001" inputmode="decimal" required>
+            <button class="mark" id="markStart">设为当前播放位置</button>
           </div>
           <div>
             <label for="clipEnd">结束时间（秒）</label>
-            <input id="clipEnd" type="number" min="0" step="0.001" inputmode="decimal" required>
-            <button class="mark" id="markEnd" aria-label="用当前播放位置作为结束时间">设为当前播放位置</button>
+            <input id="clipEnd" type="number" min="0" step="0.000001" inputmode="decimal" required>
+            <button class="mark" id="markEnd">设为当前播放位置</button>
           </div>
         </div>
         <div class="clipActions">
@@ -389,10 +420,100 @@ function showSource(st) {
     $("sepStatus").textContent = "";
 }
 
-// 片段预览使用原视频，导出时才请求 FFmpeg 编码。
+// 预览和逐帧定位共用原视频，慢放不改变下载文件的速度。
 const video = $("preview");
 let clipDuration = 0, previewEnd = null;
-const seconds = value => Number(value.toFixed(3));
+const seconds = value => Number(value.toFixed(6));
+let frames = [], frameRequest, playbackTick;
+
+function resetFrames() {
+  frameRequest?.abort();
+  cancelAnimationFrame(playbackTick);
+  frames = [];
+  $("frameBox").hidden = true;
+  $("playRate").disabled = $("prevFrame").disabled = $("nextFrame").disabled = $("frameSlider").disabled = true;
+  $("frameSlider").max = $("frameSlider").value = 1;
+  video.playbackRate = video.defaultPlaybackRate = 1;
+  $("playRate").value = "1";
+  $("markStart").textContent = $("markEnd").textContent = "设为当前播放位置";
+}
+
+async function loadFrames() {
+  frameRequest?.abort();
+  frameRequest = new AbortController();
+  const {signal} = frameRequest;
+  $("frameInfo").textContent = "正在读取视频帧，可先慢放…";
+  try {
+    const r = await api(`/api/jobs/${jobId}/frames`, {signal});
+    const data = await r.json();
+    if (signal.aborted) return;
+    if (!r.ok || !Array.isArray(data) || !data.length) throw new Error();
+    frames = data;
+    $("frameSlider").max = frames.length;
+    $("frameSlider").disabled = false;
+    $("markStart").textContent = "从当前帧开始";
+    $("markEnd").textContent = "到当前帧结束（含）";
+    showFrame();
+  } catch {
+    if (!signal.aborted) $("frameInfo").textContent = "无法读取帧位置，仍可慢放或按秒截取。";
+  }
+}
+
+// 二分查找当前帧，兼容相邻帧时间间隔不等的录屏和手机视频。
+function frameAt(time) {
+  let lo = 0, hi = frames.length;
+  while (lo + 1 < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (frames[mid] <= time) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function showFrame(index = frameAt(video.currentTime)) {
+  if (!frames.length) return;
+  $("frameSlider").value = index + 1;
+  $("prevFrame").disabled = index === 0;
+  $("nextFrame").disabled = index === frames.length - 1;
+  $("frameInfo").textContent = `第 ${index + 1} / ${frames.length} 帧 · ${frames[index].toFixed(6)} 秒`;
+}
+
+function seekFrame(index) {
+  if (index < 0 || index >= frames.length) return;
+  previewEnd = null;
+  video.pause();
+  // 定位到该帧的显示区间内部，避开浏览器在时间边界上的舍入误差。
+  const end = frames[index + 1] ?? clipDuration;
+  video.currentTime = (frames[index] + end) / 2;
+  showFrame(index);
+}
+
+$("prevFrame").onclick = () => seekFrame(frameAt(video.currentTime) - 1);
+$("nextFrame").onclick = () => seekFrame(frameAt(video.currentTime) + 1);
+$("frameSlider").oninput = e => seekFrame(e.target.valueAsNumber - 1);
+document.addEventListener("keydown", e => {
+  if (!frames.length || e.ctrlKey || e.altKey || e.metaKey || e.isComposing ||
+      e.target.matches("input:not([type=range]),textarea,[contenteditable]")) return;
+  if (e.code !== "Comma" && e.code !== "Period") return;
+  e.preventDefault();
+  $(e.code === "Comma" ? "prevFrame" : "nextFrame").click();
+});
+$("playRate").onchange = e => {
+  const rate = Number(e.target.value);
+  try {
+    video.playbackRate = rate;
+  } catch {
+    e.target.value = String(video.playbackRate);
+    $("frameInfo").textContent = "浏览器不支持该速度，请换一个倍速。";
+  }
+};
+video.onratechange = () => {
+  const rate = String(video.playbackRate);
+  if (!$("playRate").querySelector(`option[value="${rate}"]`)) {
+    $("playRate").add(new Option(rate + "×", rate));
+  }
+  $("playRate").value = rate;
+};
 
 function clearExport(kind) {
   const link = $(kind + "Download");
@@ -404,12 +525,15 @@ function clearExport(kind) {
 
 function resetClip() {
   previewEnd = null;
+  resetFrames();
   clearExport("clip");
   $("clipBox").hidden = true;
 }
 
 function initClip(duration) {
   resetClip();
+  $("frameBox").hidden = false;
+  $("frameInfo").textContent = "正在加载视频…";
   clipDuration = seconds(Number(duration) || 0);
   $("clipBox").hidden = false;
   $("clipStart").value = 0;
@@ -427,7 +551,7 @@ function updateClip() {
   if (!Number.isFinite(start) || !Number.isFinite(end)) error = "请填写开始和结束时间。";
   else if (start < 0 || end <= start) error = "开始时间不能小于 0，结束时间必须晚于开始时间。";
   else if (clipDuration && end > clipDuration) error = `结束时间不能超过视频时长 ${clipDuration} 秒。`;
-  else if (!$("clipStart").validity.valid || !$("clipEnd").validity.valid) error = "时间最多保留三位小数。";
+  else if (!$("clipStart").validity.valid || !$("clipEnd").validity.valid) error = "时间最多保留六位小数。";
   $("clipLength").textContent = error ? "请调整时间" : `片段时长 ${seconds(end - start)} 秒`;
   $("clipStatus").className = "err";
   $("clipStatus").textContent = error;
@@ -445,22 +569,48 @@ video.onloadedmetadata = () => {
   }
   $("markStart").disabled = $("markEnd").disabled = false;
   $("clipPreview").disabled = $("clipBtn").disabled;
+  $("playRate").disabled = false;
+  loadFrames();
+};
+video.onerror = () => {
+  if (!$("frameBox").hidden) $("frameInfo").textContent = "浏览器无法预览此视频，仍可按秒截取。";
 };
 for (const side of ["Start","End"]) {
   $("mark" + side).onclick = () => {
-    $("clip" + side).value = seconds(video.currentTime);
+    video.pause();
+    const index = frameAt(video.currentTime);
+    $("clip" + side).value = !frames.length ? seconds(video.currentTime) :
+      side === "Start" ? frames[index] : (frames[index + 1] ?? clipDuration);
     updateClip();
   };
 }
-video.ontimeupdate = () => {
+function updatePlayback() {
   if (previewEnd !== null && video.currentTime >= previewEnd) {
     const end = previewEnd;
     previewEnd = null;
     video.pause();
-    video.currentTime = end;
+    if (frames.length) seekFrame(frameAt(end - 0.000001));
+    else video.currentTime = end;
   }
+  if (frames.length) {
+    const index = frameAt(video.currentTime);
+    if ($("frameSlider").valueAsNumber !== index + 1) showFrame(index);
+  }
+}
+video.ontimeupdate = video.onseeked = updatePlayback;
+video.onplay = () => {
+  cancelAnimationFrame(playbackTick);
+  function tick() {
+    updatePlayback();
+    if (!video.paused) playbackTick = requestAnimationFrame(tick);
+  }
+  playbackTick = requestAnimationFrame(tick);
 };
-video.onpause = () => { previewEnd = null; };
+video.onpause = () => {
+  cancelAnimationFrame(playbackTick);
+  previewEnd = null;
+  showFrame();
+};
 $("clipPreview").onclick = async () => {
   video.currentTime = $("clipStart").valueAsNumber;
   previewEnd = $("clipEnd").valueAsNumber;

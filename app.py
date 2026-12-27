@@ -390,15 +390,18 @@ def to_mp3(src: Path, dest: Path):
                    check=True, timeout=300)
 
 
+def ffprobe_bin() -> str:
+    ffmpeg = Path(ffmpeg_bin())
+    sibling = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
+    return str(sibling) if sibling.is_file() else "ffprobe"
+
+
 def probe_media(media: Path) -> dict:
     """ffprobe 拿时长/分辨率，失败不阻断。"""
     info = {"source_file": media.name, "source_size": media.stat().st_size}
-    ffmpeg = Path(ffmpeg_bin())
-    sibling = ffmpeg.with_name("ffprobe" + ffmpeg.suffix)
-    ffprobe = str(sibling) if sibling.is_file() else "ffprobe"
     try:
         r = subprocess.run(
-            [ffprobe, "-v", "error", "-select_streams", "V:0", "-show_entries",
+            [ffprobe_bin(), "-v", "error", "-select_streams", "V:0", "-show_entries",
              "format=duration:stream=codec_type,codec_name,width,height,duration",
              "-of", "json", str(media)],
             capture_output=True, encoding="utf-8", errors="replace", timeout=60)
@@ -413,6 +416,33 @@ def probe_media(media: Path) -> dict:
     except Exception:
         pass
     return info
+
+
+def frame_times(media: Path) -> list[float]:
+    """按显示顺序读取真实帧时间，减去容器起始时间以匹配播放器时间轴。"""
+    result = subprocess.run(
+        [ffprobe_bin(), "-v", "error", "-select_streams", "V:0",
+         "-show_entries", "frame=best_effort_timestamp_time:format=start_time",
+         "-of", "csv=p=1", str(media)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=600,
+    )
+    if result.returncode:
+        raise RuntimeError("读取视频帧失败，请检查视频文件。")
+    origin = 0.0
+    times = []
+    for line in result.stdout.splitlines():
+        # 部分编码还会输出帧的附加信息，只取第一个时间字段。
+        kind, _, fields = line.partition(",")
+        stamp = fields.partition(",")[0]
+        if kind not in ("frame", "format") or stamp in ("", "N/A"):
+            continue
+        if kind == "format":
+            origin = float(stamp)
+        else:
+            times.append(float(stamp))
+    if not times:
+        raise ValueError("没有可定位的视频帧。")
+    return sorted({max(0.0, round(t - origin, 6)) for t in times})
 
 
 def separated_tracks(jdir: Path) -> tuple[Path, Path]:
@@ -658,10 +688,7 @@ def create_app():
         spawn_worker(jdir, "cpu")
         return {"job_id": job_id}
 
-    @app.post("/api/jobs/{job_id}/clip")
-    def api_clip(job_id: str, start: float = Form(...), end: float = Form(...),
-                 x_app_password: str | None = Header(None)):
-        check_password(x_app_password)
+    def parsed_video(job_id: str) -> Path:
         if not re.fullmatch(r"[a-f0-9]{12}", job_id):
             raise HTTPException(404, "任务不存在")
         jdir = job_dir(job_id)
@@ -670,6 +697,26 @@ def create_app():
         media = find_source_file(jdir)
         if not media:
             raise HTTPException(404, "原视频不存在，请重新上传或解析。")
+        return media
+
+    @app.get("/api/jobs/{job_id}/frames")
+    def api_frames(job_id: str, x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        media = parsed_video(job_id)
+        try:
+            return JSONResponse(frame_times(media))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise HTTPException(504, "读取视频帧超时，仍可按秒截取。") from exc
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(500, "读取视频帧失败，请检查视频和 ffprobe。") from exc
+
+    @app.post("/api/jobs/{job_id}/clip")
+    def api_clip(job_id: str, start: float = Form(...), end: float = Form(...),
+                 x_app_password: str | None = Header(None)):
+        check_password(x_app_password)
+        media = parsed_video(job_id)
         try:
             path = clip_video(media, start, end)
         except ValueError as exc:

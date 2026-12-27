@@ -57,3 +57,28 @@ class ClipMediaTests(unittest.TestCase):
                         "color=blue:s=96x64:r=20:d=2", str(self.media)], check=True)
         output = app.clip_video(self.media, 0.25, 1.75)
         self.assertAlmostEqual(app.probe_media(output)["duration"], 1.5, places=2)
+
+    def test_variable_frame_times_and_single_frame_clip(self):
+        # 去掉两帧，保留时间间隙。第 3 帧为绿色，持续到第 4 帧开始。
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "color=red:s=96x64:r=30:d=0.4,drawbox=color=lime:t=fill:enable='eq(n,2)',"
+            "select='not(between(n,3,4))'",
+            "-fps_mode", "vfr", "-c:v", "libx264", str(self.media),
+        ], check=True)
+        times = app.frame_times(self.media)
+        self.assertEqual(times, [round(n / 30, 6) for n in range(12) if n not in (3, 4)])
+        output = app.clip_video(self.media, times[2], times[3])
+        rgb = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", str(output), "-vf", "scale=1:1",
+            "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"
+        ])
+        self.assertEqual(len(rgb), 3)
+        self.assertGreater(rgb[1], 200)
+
+    def test_frame_times_relative_to_container_start(self):
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=96x64:r=25:d=0.16",
+            "-output_ts_offset", "2", str(self.media),
+        ], check=True)
+        self.assertEqual(app.frame_times(self.media), [0, 0.04, 0.08, 0.12])
